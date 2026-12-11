@@ -76,6 +76,26 @@ pub const RULES: &[Rule] = &[
         summary: "every call forwards the same field to a private function that uses it to decide how to handle another input (compiler driver only)",
     },
     Rule {
+        id: "exposed-validated-field",
+        set: RuleSet::Lints,
+        summary: "a public field is validated by a fallible constructor, allowing post-construction mutation to violate the invariant (compiler driver only)",
+    },
+    Rule {
+        id: "correlated-option-field",
+        set: RuleSet::Lints,
+        summary: "a None branch on an Option field checks emptiness of a sibling field as an invariant (compiler driver only)",
+    },
+    Rule {
+        id: "redundant-private-guard",
+        set: RuleSet::Lints,
+        summary: "every caller of a module-private function already establishes its early-return guard (compiler driver only)",
+    },
+    Rule {
+        id: "phase-bleed-variant",
+        set: RuleSet::Lints,
+        summary: "an enum variant from another lifecycle phase or inaccessible module is matched as unreachable or dead (compiler driver only)",
+    },
+    Rule {
         id: "correlated-state",
         set: RuleSet::Lints,
         summary: "constructed fields preserve an implication not encoded by their types",

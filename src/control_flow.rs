@@ -48,6 +48,29 @@ pub enum CompilerEvidence {
         decision: Related,
         other_calls: Vec<Related>,
     },
+    ExposedValidatedField {
+        owner: String,
+        field: String,
+        constructor: String,
+        validation: Related,
+    },
+    CorrelatedOptionField {
+        owner: String,
+        option_field: String,
+        sibling_field: String,
+        fields: Vec<Related>,
+    },
+    RedundantPrivateGuard {
+        callee: String,
+        call_count: usize,
+        callers: Vec<Related>,
+    },
+    PhaseBleedVariant {
+        owner: String,
+        variant: String,
+        reason: String,
+        constructors: Vec<Related>,
+    },
     OptionBoundary {
         parameter: String,
         chain: Vec<Related>,
@@ -215,6 +238,72 @@ pub fn lint_compiler(
                 ).help(format!("Consider passing `&{owner}` to `{callee}` and reading `{field}` there."));
                 let report = label_sites(report, std::slice::from_ref(decision));
                 ("forwarded-field", label_sites(report, other_calls))
+            }
+            CompilerEvidence::ExposedValidatedField {
+                owner,
+                field,
+                constructor,
+                validation,
+            } => {
+                let report = Report::new(
+                    format!("`{owner}::{field}` is exposed despite validation in `{constructor}`"),
+                    *span,
+                    "exposed field can be mutated after construction",
+                )
+                .help("Make the field private and expose a read-only accessor so callers cannot violate the constructor's invariant.");
+                (
+                    "exposed-validated-field",
+                    label_sites(report, std::slice::from_ref(validation)),
+                )
+            }
+            CompilerEvidence::CorrelatedOptionField {
+                owner,
+                option_field,
+                sibling_field,
+                fields,
+            } => {
+                let report = Report::new(
+                    format!(
+                        "`{owner}::{sibling_field}` is checked for emptiness when `{owner}::{option_field}` is `None`"
+                    ),
+                    *span,
+                    "sibling invariant checked on `None`",
+                )
+                .help(format!(
+                    "Pair `{option_field}` and `{sibling_field}` inside one `Option` (or an enum variant) so `{sibling_field}` cannot exist without `{option_field}`."
+                ));
+                ("correlated-option-field", label_sites(report, fields))
+            }
+            CompilerEvidence::RedundantPrivateGuard {
+                callee,
+                call_count,
+                callers,
+            } => {
+                let calls = match call_count {
+                    1 => "the only caller".to_owned(),
+                    count => format!("all {count} callers"),
+                };
+                let report = Report::new(
+                    format!("{calls} of `{callee}` already establish this guard"),
+                    *span,
+                    "redundant guard in module-private function",
+                )
+                .help("Remove the duplicate check (or encode the invariant in a validated type) so validation lives once at the boundary.");
+                ("redundant-private-guard", label_sites(report, callers))
+            }
+            CompilerEvidence::PhaseBleedVariant {
+                owner,
+                variant,
+                reason,
+                constructors,
+            } => {
+                let report = Report::new(
+                    format!("`{owner}::{variant}` bleeds into this match from another phase"),
+                    *span,
+                    reason,
+                )
+                .help("Split the phases into separate enums so this function only matches variants reachable in its phase.");
+                ("phase-bleed-variant", label_sites(report, constructors))
             }
             CompilerEvidence::OptionBoundary { parameter, chain } => {
                 let mut report = Report::new("optionality passes through this call chain", *span, format!("`{parameter}` reaches the absence decision unchanged"))
