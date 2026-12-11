@@ -6,8 +6,10 @@ mod forwarded_fields;
 mod io_and_control_flow;
 mod phase_bleed_variants;
 mod redundant_private_guards;
+mod retry_and_io;
 mod tangles;
 mod unbounded_collect;
+mod workspace_hygiene;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::{DefKind, Res};
@@ -31,6 +33,8 @@ pub(crate) fn findings(tcx: TyCtxt<'_>, sources: &Sources) -> Result<Vec<Located
     findings.extend(async_lifecycle::findings(tcx, sources)?);
     findings.extend(io_and_control_flow::findings(tcx, sources)?);
     findings.extend(unbounded_collect::findings(tcx, sources)?);
+    findings.extend(retry_and_io::findings(tcx, sources)?);
+    findings.extend(workspace_hygiene::findings(tcx, sources)?);
     Ok(findings)
 }
 

@@ -92,6 +92,25 @@ pub enum CompilerEvidence {
         labeled_jumps: usize,
         loop_branches: usize,
     },
+    DestructiveTakeOnRetry {
+        field: String,
+        fallible: Related,
+    },
+    FirstOnlyListHeader {
+        header: String,
+        method: String,
+    },
+    UncompiledRustSource {
+        path: String,
+    },
+    OrphanRegressionFixture {
+        path: String,
+    },
+    UnboundedAcceptErrorRetry,
+    AmbientInputInSimulation {
+        api: String,
+        entry: String,
+    },
     OptionBoundary {
         parameter: String,
         chain: Vec<Related>,
@@ -400,6 +419,65 @@ pub fn lint_compiler(
                     "non-linear cyclic control flow",
                 )
                 .help("Flatten nested loops or labeled jumps into helper functions or an explicit state machine."),
+            ),
+            CompilerEvidence::DestructiveTakeOnRetry { field, fallible } => {
+                let report = Report::new(
+                    format!(
+                        "`mem::take` clears `self.{field}` before a fallible operation without restoring it on error"
+                    ),
+                    *span,
+                    "field cleared before fallible step",
+                )
+                .help("Borrow or clone before the fallible step, or restore the field on the error path so a retry does not observe the default value.");
+                (
+                    "destructive-take-on-retry",
+                    label_sites(report, std::slice::from_ref(fallible)),
+                )
+            }
+            CompilerEvidence::FirstOnlyListHeader { header, method } => (
+                "first-only-list-header",
+                Report::new(
+                    format!("`HeaderMap::{method}` reads only the first `{header}` field line"),
+                    *span,
+                    "ignores subsequent header lines",
+                )
+                .help("Use `HeaderMap::get_all` so multiple header lines are combined rather than silently dropped."),
+            ),
+            CompilerEvidence::UncompiledRustSource { path } => (
+                "uncompiled-rust-source",
+                Report::new(
+                    format!("`{path}` is present under the source root but not compiled by this crate"),
+                    *span,
+                    "crate root has no `mod` or `include!` edge to this file",
+                )
+                .help("Wire the file into the module tree or delete it so dead code and tests do not silently escape compilation."),
+            ),
+            CompilerEvidence::OrphanRegressionFixture { path } => (
+                "orphan-regression-fixture",
+                Report::new(
+                    format!("regression fixture `{path}` does not match any test in this crate"),
+                    *span,
+                    "unreferenced regression fixture",
+                )
+                .help("Rename the fixture to match its test path or remove the stale fixture."),
+            ),
+            CompilerEvidence::UnboundedAcceptErrorRetry => (
+                "unbounded-accept-error-retry",
+                Report::new(
+                    "listener `accept` loop immediately retries catch-all errors without backoff or error-kind handling",
+                    *span,
+                    "tight spin-retry on persistent accept error",
+                )
+                .help("Classify `io::ErrorKind` (transient connection reset vs resource exhaustion vs fatal) and back off on resource errors."),
+            ),
+            CompilerEvidence::AmbientInputInSimulation { api, entry } => (
+                "ambient-input-in-simulation",
+                Report::new(
+                    format!("ambient `{api}` is reachable from deterministic simulation `{entry}`"),
+                    *span,
+                    "nondeterministic ambient input",
+                )
+                .help("Inject time, IDs, or seeded randomness from the simulation harness instead of reading host ambient state."),
             ),
             CompilerEvidence::OptionBoundary { parameter, chain } => {
                 let mut report = Report::new("optionality passes through this call chain", *span, format!("`{parameter}` reaches the absence decision unchanged"))

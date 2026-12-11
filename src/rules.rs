@@ -131,6 +131,36 @@ pub const RULES: &[Rule] = &[
         summary: "function has non-linear cyclic control flow with nested loops or labeled jumps and dense branching (compiler driver only)",
     },
     Rule {
+        id: "destructive-take-on-retry",
+        set: RuleSet::Lints,
+        summary: "mem::take on a receiver field before a fallible operation leaves the default in place on error (compiler driver only)",
+    },
+    Rule {
+        id: "first-only-list-header",
+        set: RuleSet::Lints,
+        summary: "HeaderMap::get or remove reads only the first value of a multi-value conditional header (compiler driver only)",
+    },
+    Rule {
+        id: "uncompiled-rust-source",
+        set: RuleSet::Lints,
+        summary: "handwritten .rs file under the crate source root is not compiled by any mod or include edge (compiler driver only)",
+    },
+    Rule {
+        id: "orphan-regression-fixture",
+        set: RuleSet::Lints,
+        summary: "regression fixture file does not match any discovered test in the crate (compiler driver only)",
+    },
+    Rule {
+        id: "unbounded-accept-error-retry",
+        set: RuleSet::Lints,
+        summary: "listener accept loop immediately retries catch-all errors without backoff or error-kind handling (compiler driver only)",
+    },
+    Rule {
+        id: "ambient-input-in-simulation",
+        set: RuleSet::Lints,
+        summary: "wall-clock, PID, or OS randomness is reachable from a deterministic simulation entry point (compiler driver only)",
+    },
+    Rule {
         id: "correlated-state",
         set: RuleSet::Lints,
         summary: "constructed fields preserve an implication not encoded by their types",
