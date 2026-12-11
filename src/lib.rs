@@ -24,6 +24,7 @@ mod rules;
 mod rust_rules;
 mod rust_syntax;
 mod source;
+mod sql_and_test_rules;
 mod suggest;
 mod suppress;
 mod test_review_rules;
@@ -178,6 +179,7 @@ fn lint_here(
             rust_rules::lint(&mut sink, file, input, config, boundary);
             api_rules::lint(&mut sink, file);
             expression_rules::lint(&mut sink, file, boundary);
+            sql_and_test_rules::lint(&mut sink, file);
             test_review_rules::lint(&mut sink, file, &input.name);
             hegel_inputs::lint(&mut sink, file);
             hegel_policy::lint(&mut sink, file);

@@ -161,6 +161,201 @@ pub const RULES: &[Rule] = &[
         summary: "wall-clock, PID, or OS randomness is reachable from a deterministic simulation entry point (compiler driver only)",
     },
     Rule {
+        id: "panicking-from-impl",
+        set: RuleSet::Lints,
+        summary: "From impl over a foreign or raw input can panic instead of using TryFrom (compiler driver only)",
+    },
+    Rule {
+        id: "map-err-wildcard",
+        set: RuleSet::Lints,
+        summary: "map_err(|_| ...) collapses a multi-variant error enum into one cause (compiler driver only)",
+    },
+    Rule {
+        id: "defaulted-persistence-load",
+        set: RuleSet::Lints,
+        summary: "persistence trait load method defaults to an empty Ok value, letting implementors silently skip loading (compiler driver only)",
+    },
+    Rule {
+        id: "silent-zero-repair",
+        set: RuleSet::Lints,
+        summary: "public or deserialized unsigned field is silently clamped with .max(1) instead of using NonZero (compiler driver only)",
+    },
+    Rule {
+        id: "narrowing-as-cast-on-const",
+        set: RuleSet::Lints,
+        summary: "as-cast on a constant narrows or changes signedness silently (compiler driver only)",
+    },
+    Rule {
+        id: "wildcard-arm-on-local-enum",
+        set: RuleSet::Lints,
+        summary: "catch-all wildcard arm on a local exhaustive enum hides new variants (compiler driver only)",
+    },
+    Rule {
+        id: "bool-armed-drop-guard",
+        set: RuleSet::Lints,
+        summary: "Drop guard tracks armed state with a bool instead of a typed state or Option (compiler driver only)",
+    },
+    Rule {
+        id: "guard-disarmed-before-result",
+        set: RuleSet::Lints,
+        summary: "guard is disarmed before a subsequent fallible operation can fail (compiler driver only)",
+    },
+    Rule {
+        id: "join-handle-detached-on-error-path",
+        set: RuleSet::Lints,
+        summary: "owned JoinHandle is detached on an early error return before being joined (compiler driver only)",
+    },
+    Rule {
+        id: "worker-error-masked-by-channel-close",
+        set: RuleSet::Lints,
+        summary: "returning ? on a channel error before joining a worker masks the worker's own failure (compiler driver only)",
+    },
+    Rule {
+        id: "pool-conn-held-across-pool-acquire",
+        set: RuleSet::Lints,
+        summary: "acquiring a second pool connection while holding one can deadlock under small pools (compiler driver only)",
+    },
+    Rule {
+        id: "lock-guard-outlives-use-in-arm",
+        set: RuleSet::Lints,
+        summary: "lock guard remains live across an await point (compiler driver only)",
+    },
+    Rule {
+        id: "sync-db-call-on-async-thread",
+        set: RuleSet::Lints,
+        summary: "synchronous database call runs directly inside an async function (compiler driver only)",
+    },
+    Rule {
+        id: "rusqlite-uncached-statement",
+        set: RuleSet::Lints,
+        summary: "rusqlite prepare() used where prepare_cached() avoids repeated SQL compilation (compiler driver only)",
+    },
+    Rule {
+        id: "zip-compare-without-length-check",
+        set: RuleSet::Lints,
+        summary: "zip comparison asserts elements without checking both collections have equal length (compiler driver only)",
+    },
+    Rule {
+        id: "debug-assert-on-result",
+        set: RuleSet::Lints,
+        summary: "debug_assert! checks a fallible Result and disappears in release builds",
+    },
+    Rule {
+        id: "ok-question-on-decode",
+        set: RuleSet::Lints,
+        summary: ".ok()? on a decode or parse call turns corruption into None (compiler driver only)",
+    },
+    Rule {
+        id: "bin-main-discards-server-result",
+        set: RuleSet::Lints,
+        summary: "main discards a Result returned by a server or runner entry point (compiler driver only)",
+    },
+    Rule {
+        id: "bool-roundtrip-enum",
+        set: RuleSet::Lints,
+        summary: "local enum implements From<bool>, recreating boolean state (compiler driver only)",
+    },
+    Rule {
+        id: "ambient-entropy-in-production",
+        set: RuleSet::Lints,
+        summary: "ambient time, PID, or OS randomness called in a library crate that depends on turmoil (compiler driver only)",
+    },
+    Rule {
+        id: "hash-iteration-in-deterministic-path",
+        set: RuleSet::Lints,
+        summary: "iterating a HashMap or HashSet in a deterministic simulation path introduces nondeterministic order (compiler driver only)",
+    },
+    Rule {
+        id: "inline-telemetry-attribute-key",
+        set: RuleSet::Lints,
+        summary: "telemetry attribute key is an inline string literal instead of a shared constant",
+    },
+    Rule {
+        id: "mutually-exclusive-sibling-maps",
+        set: RuleSet::Lints,
+        summary: "sibling map or set fields on the same struct have paired insert/remove transitions (compiler driver only)",
+    },
+    Rule {
+        id: "sql-statement-in-unbounded-loop",
+        set: RuleSet::Lints,
+        summary: "database query or execute runs inside a loop instead of a batched statement (compiler driver only)",
+    },
+    Rule {
+        id: "sql-limit-without-total-order",
+        set: RuleSet::Lints,
+        summary: "SQL query uses LIMIT without an ORDER BY clause",
+    },
+    Rule {
+        id: "sql-built-with-format",
+        set: RuleSet::Lints,
+        summary: "SQL statement is assembled dynamically with format!",
+    },
+    Rule {
+        id: "gate-read-outside-transaction",
+        set: RuleSet::Lints,
+        summary: "decision query runs before beginning a transaction, creating a TOCTOU window (compiler driver only)",
+    },
+    Rule {
+        id: "select-for-update-unordered",
+        set: RuleSet::Lints,
+        summary: "SELECT ... FOR UPDATE without ORDER BY risks lock-order deadlocks",
+    },
+    Rule {
+        id: "spawn-before-commit-side-effect",
+        set: RuleSet::Lints,
+        summary: "side effect or spawn runs inside a transaction before commit completes (compiler driver only)",
+    },
+    Rule {
+        id: "unbounded-global-scan-in-loop",
+        set: RuleSet::Lints,
+        summary: "SQL SELECT inside a loop has neither WHERE nor LIMIT",
+    },
+    Rule {
+        id: "cache-invalidation-order",
+        set: RuleSet::Lints,
+        summary: "cache invalidation runs before the database write or commit, racing with inflight fills (compiler driver only)",
+    },
+    Rule {
+        id: "strict-wire-enum-parse",
+        set: RuleSet::Lints,
+        summary: "wire enum parser returns Option and silently maps unknown values to None (compiler driver only)",
+    },
+    Rule {
+        id: "len-only-result-assert",
+        set: RuleSet::Lints,
+        summary: "test asserts only the length of a Result or response collection without checking element outcomes (compiler driver only)",
+    },
+    Rule {
+        id: "one-sided-expected-check",
+        set: RuleSet::Lints,
+        summary: "verifier loops over expected keys against actual.get() without asserting equal lengths (compiler driver only)",
+    },
+    Rule {
+        id: "vacuous-oracle-skip",
+        set: RuleSet::Lints,
+        summary: "test or oracle Err(_) arm returns or continues without checking the error (compiler driver only)",
+    },
+    Rule {
+        id: "string-matched-error-in-test",
+        set: RuleSet::Lints,
+        summary: "test asserts on an error's formatted string instead of matching its structured type (compiler driver only)",
+    },
+    Rule {
+        id: "unbounded-test-retry-loop",
+        set: RuleSet::Lints,
+        summary: "bare loop with sleep/yield in a test lacks an explicit attempt bound or deadline",
+    },
+    Rule {
+        id: "raw-timeout-literal-in-test",
+        set: RuleSet::Lints,
+        summary: "test uses a bare Duration literal instead of a named timeout constant",
+    },
+    Rule {
+        id: "hegel-unused-seed",
+        set: RuleSet::Lints,
+        summary: "Hegel test draws an input binding that is never used",
+    },
+    Rule {
         id: "correlated-state",
         set: RuleSet::Lints,
         summary: "constructed fields preserve an implication not encoded by their types",

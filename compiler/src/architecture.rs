@@ -1,4 +1,6 @@
 mod async_lifecycle;
+mod concurrency_and_db;
+mod correctness_rules;
 mod correlated_option_fields;
 mod exposed_validated_fields;
 mod field_leaks;
@@ -8,6 +10,7 @@ mod phase_bleed_variants;
 mod redundant_private_guards;
 mod retry_and_io;
 mod tangles;
+mod test_hygiene;
 mod unbounded_collect;
 mod workspace_hygiene;
 
@@ -35,6 +38,9 @@ pub(crate) fn findings(tcx: TyCtxt<'_>, sources: &Sources) -> Result<Vec<Located
     findings.extend(unbounded_collect::findings(tcx, sources)?);
     findings.extend(retry_and_io::findings(tcx, sources)?);
     findings.extend(workspace_hygiene::findings(tcx, sources)?);
+    findings.extend(correctness_rules::findings(tcx, sources)?);
+    findings.extend(concurrency_and_db::findings(tcx, sources)?);
+    findings.extend(test_hygiene::findings(tcx, sources)?);
     Ok(findings)
 }
 

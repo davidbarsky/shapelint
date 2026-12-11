@@ -111,6 +111,83 @@ pub enum CompilerEvidence {
         api: String,
         entry: String,
     },
+    PanickingFromImpl {
+        source_ty: String,
+    },
+    MapErrWildcard {
+        error_ty: String,
+    },
+    DefaultedPersistenceLoad {
+        trait_name: String,
+        method: String,
+    },
+    SilentZeroRepair {
+        owner: String,
+        field: String,
+    },
+    NarrowingAsCastOnConst {
+        from_ty: String,
+        to_ty: String,
+    },
+    WildcardArmOnLocalEnum {
+        enum_name: String,
+    },
+    BoolArmedDropGuard {
+        owner: String,
+        field: String,
+    },
+    GuardDisarmedBeforeResult {
+        method: String,
+    },
+    JoinHandleDetachedOnErrorPath,
+    WorkerErrorMaskedByChannelClose,
+    PoolConnHeldAcrossPoolAcquire,
+    LockGuardOutlivesUseInArm {
+        guard_ty: String,
+    },
+    SyncDbCallOnAsyncThread {
+        method: String,
+    },
+    RusqliteUncachedStatement,
+    ZipCompareWithoutLengthCheck,
+    OkQuestionOnDecode {
+        callee: String,
+    },
+    BinMainDiscardsServerResult {
+        callee: String,
+    },
+    BoolRoundtripEnum {
+        enum_name: String,
+    },
+    AmbientEntropyInProduction {
+        api: String,
+    },
+    HashIterationInDeterministicPath {
+        collection: String,
+        entry: String,
+    },
+    MutuallyExclusiveSiblingMaps {
+        owner: String,
+        first: String,
+        second: String,
+    },
+    SqlStatementInUnboundedLoop {
+        method: String,
+    },
+    GateReadOutsideTransaction,
+    SpawnBeforeCommitSideEffect {
+        effect: String,
+    },
+    CacheInvalidationOrder,
+    StrictWireEnumParse {
+        enum_name: String,
+    },
+    LenOnlyResultAssert,
+    OneSidedExpectedCheck,
+    VacuousOracleSkip,
+    StringMatchedErrorInTest {
+        error_ty: String,
+    },
     OptionBoundary {
         parameter: String,
         chain: Vec<Related>,
@@ -478,6 +555,280 @@ pub fn lint_compiler(
                     "nondeterministic ambient input",
                 )
                 .help("Inject time, IDs, or seeded randomness from the simulation harness instead of reading host ambient state."),
+            ),
+            CompilerEvidence::PanickingFromImpl { source_ty } => (
+                "panicking-from-impl",
+                Report::new(
+                    format!("`From<{source_ty}>` implementation can panic"),
+                    *span,
+                    "panicking path inside infallible `From`",
+                )
+                .help("Implement `TryFrom` instead of panicking in `From`."),
+            ),
+            CompilerEvidence::MapErrWildcard { error_ty } => (
+                "map-err-wildcard",
+                Report::new(
+                    format!("`map_err(|_| ...)` collapses multi-variant error `{error_ty}`"),
+                    *span,
+                    "ignores distinct error variants",
+                )
+                .help("Match the error variants explicitly so fatal or simulated faults are not masked as routine errors."),
+            ),
+            CompilerEvidence::DefaultedPersistenceLoad { trait_name, method } => (
+                "defaulted-persistence-load",
+                Report::new(
+                    format!("`{trait_name}::{method}` defaults to an empty `Ok` value"),
+                    *span,
+                    "empty default load implementation",
+                )
+                .help("Make the load method required on the trait so new store implementations cannot silently skip persisted state."),
+            ),
+            CompilerEvidence::SilentZeroRepair { owner, field } => (
+                "silent-zero-repair",
+                Report::new(
+                    format!("`{owner}::{field}` is silently repaired with `.max(1)`"),
+                    *span,
+                    "silent zero clamp",
+                )
+                .help("Type the field as `NonZero*` so invalid zero values are rejected at the boundary."),
+            ),
+            CompilerEvidence::NarrowingAsCastOnConst { from_ty, to_ty } => (
+                "narrowing-as-cast-on-const",
+                Report::new(
+                    format!("`as {to_ty}` on constant of type `{from_ty}` can silently truncate or wrap"),
+                    *span,
+                    "unchecked narrowing cast on constant",
+                )
+                .help("Use `TryFrom` or add a compile-time `const` assertion guarding the range."),
+            ),
+            CompilerEvidence::WildcardArmOnLocalEnum { enum_name } => (
+                "wildcard-arm-on-local-enum",
+                Report::new(
+                    format!("wildcard `_` arm on local enum `{enum_name}` hides future variants"),
+                    *span,
+                    "catch-all on exhaustive local enum",
+                )
+                .help("List the remaining variants explicitly so adding a new variant produces a compile error here."),
+            ),
+            CompilerEvidence::BoolArmedDropGuard { owner, field } => (
+                "bool-armed-drop-guard",
+                Report::new(
+                    format!("`Drop` guard `{owner}` tracks armed state with boolean field `{field}`"),
+                    *span,
+                    "boolean armed flag",
+                )
+                .help("Store the guarded resource in an `Option` (taking it on disarm) or use a typed state enum."),
+            ),
+            CompilerEvidence::GuardDisarmedBeforeResult { method } => (
+                "guard-disarmed-before-result",
+                Report::new(
+                    format!("guard is disarmed via `{method}` before a subsequent fallible step"),
+                    *span,
+                    "disarmed before error path",
+                )
+                .help("Disarm the guard only after all fallible steps succeed."),
+            ),
+            CompilerEvidence::JoinHandleDetachedOnErrorPath => (
+                "join-handle-detached-on-error-path",
+                Report::new(
+                    "owned `JoinHandle` is detached on an early error return before being joined",
+                    *span,
+                    "handle leaked on early return",
+                )
+                .help("Join or abort the task on the error path, or track it in a `JoinSet`."),
+            ),
+            CompilerEvidence::WorkerErrorMaskedByChannelClose => (
+                "worker-error-masked-by-channel-close",
+                Report::new(
+                    "returning `?` on a channel error before joining the worker masks the worker's failure",
+                    *span,
+                    "channel error returned before worker join",
+                )
+                .help("Join the worker handle first when the channel closes so the underlying worker error or panic is surfaced."),
+            ),
+            CompilerEvidence::PoolConnHeldAcrossPoolAcquire => (
+                "pool-conn-held-across-pool-acquire",
+                Report::new(
+                    "acquiring a second pool connection while holding one can deadlock small pools",
+                    *span,
+                    "nested pool acquisition",
+                )
+                .help("Drop the first connection guard or pass the existing connection/transaction into the callee."),
+            ),
+            CompilerEvidence::LockGuardOutlivesUseInArm { guard_ty } => (
+                "lock-guard-outlives-use-in-arm",
+                Report::new(
+                    format!("lock guard `{guard_ty}` stays live across an `.await` point"),
+                    *span,
+                    "guard held across await",
+                )
+                .help("Drop the lock guard before awaiting so the lock is not held across suspension."),
+            ),
+            CompilerEvidence::SyncDbCallOnAsyncThread { method } => (
+                "sync-db-call-on-async-thread",
+                Report::new(
+                    format!("synchronous database call `{method}` runs directly inside an `async fn`"),
+                    *span,
+                    "blocking DB call on async executor",
+                )
+                .help("Offload synchronous SQLite/DB work to `spawn_blocking` or a dedicated DB thread."),
+            ),
+            CompilerEvidence::RusqliteUncachedStatement => (
+                "rusqlite-uncached-statement",
+                Report::new(
+                    "`prepare` recompiles SQL on every call instead of using `prepare_cached`",
+                    *span,
+                    "uncached SQLite statement",
+                )
+                .help("Use `prepare_cached` for repeated queries."),
+            ),
+            CompilerEvidence::ZipCompareWithoutLengthCheck => (
+                "zip-compare-without-length-check",
+                Report::new(
+                    "`zip` comparison checks paired elements without asserting equal collection lengths",
+                    *span,
+                    "zip silently truncates to the shorter slice",
+                )
+                .help("Assert `left.len() == right.len()` before zipping."),
+            ),
+            CompilerEvidence::OkQuestionOnDecode { callee } => (
+                "ok-question-on-decode",
+                Report::new(
+                    format!("`.ok()?` on `{callee}` turns decode/parse errors into `None`"),
+                    *span,
+                    "parse failure collapsed to absence",
+                )
+                .help("Propagate the parse error in `Result` instead of erasing it into `Option`."),
+            ),
+            CompilerEvidence::BinMainDiscardsServerResult { callee } => (
+                "bin-main-discards-server-result",
+                Report::new(
+                    format!("`main` discards the `Result` returned by `{callee}`"),
+                    *span,
+                    "server/runner error discarded",
+                )
+                .help("Propagate or log and exit non-zero on failure."),
+            ),
+            CompilerEvidence::BoolRoundtripEnum { enum_name } => (
+                "bool-roundtrip-enum",
+                Report::new(
+                    format!("local enum `{enum_name}` implements `From<bool>`, recreating boolean state"),
+                    *span,
+                    "boolean roundtrip conversion",
+                )
+                .help("Construct the domain enum directly at the boundary instead of converting from `bool`."),
+            ),
+            CompilerEvidence::AmbientEntropyInProduction { api } => (
+                "ambient-entropy-in-production",
+                Report::new(
+                    format!("ambient `{api}` called in a library crate that depends on `turmoil`"),
+                    *span,
+                    "uninjected ambient time/entropy",
+                )
+                .help("Inject a clock or RNG through configuration so simulations stay deterministic."),
+            ),
+            CompilerEvidence::HashIterationInDeterministicPath { collection, entry } => (
+                "hash-iteration-in-deterministic-path",
+                Report::new(
+                    format!("iterating `{collection}` in deterministic path `{entry}` has randomized order"),
+                    *span,
+                    "nondeterministic hash iteration",
+                )
+                .help("Use `BTreeMap`/`BTreeSet`, `IndexMap`, or sort keys before iterating."),
+            ),
+            CompilerEvidence::MutuallyExclusiveSiblingMaps {
+                owner,
+                first,
+                second,
+            } => (
+                "mutually-exclusive-sibling-maps",
+                Report::new(
+                    format!("`{owner}::{first}` and `{owner}::{second}` have paired insert/remove transitions"),
+                    *span,
+                    "mutually exclusive sibling collections",
+                )
+                .help("Combine both collections into one map whose value enum represents the state."),
+            ),
+            CompilerEvidence::SqlStatementInUnboundedLoop { method } => (
+                "sql-statement-in-unbounded-loop",
+                Report::new(
+                    format!("database `{method}` runs inside a loop"),
+                    *span,
+                    "per-item SQL inside loop",
+                )
+                .help("Batch the reads or writes into a single statement or set-based query."),
+            ),
+            CompilerEvidence::GateReadOutsideTransaction => (
+                "gate-read-outside-transaction",
+                Report::new(
+                    "decision query runs before beginning a transaction",
+                    *span,
+                    "TOCTOU gate read outside transaction",
+                )
+                .help("Move the read inside the transaction or re-check it after `begin()`."),
+            ),
+            CompilerEvidence::SpawnBeforeCommitSideEffect { effect } => (
+                "spawn-before-commit-side-effect",
+                Report::new(
+                    format!("side effect `{effect}` runs before the transaction commits"),
+                    *span,
+                    "side effect ordered before commit",
+                )
+                .help("Trigger spawns, notifications, or external sends only after `commit()` succeeds."),
+            ),
+            CompilerEvidence::CacheInvalidationOrder => (
+                "cache-invalidation-order",
+                Report::new(
+                    "cache invalidation runs before the database write or commit",
+                    *span,
+                    "invalidation races with inflight cache fill",
+                )
+                .help("Invalidate the cache after the database write commits."),
+            ),
+            CompilerEvidence::StrictWireEnumParse { enum_name } => (
+                "strict-wire-enum-parse",
+                Report::new(
+                    format!("wire parser for `{enum_name}` returns `Option` and drops unknown values to `None`"),
+                    *span,
+                    "unknown wire value silently dropped",
+                )
+                .help("Return `Result` (or an explicit `Unknown` variant) so unrecognized wire values fail loudly."),
+            ),
+            CompilerEvidence::LenOnlyResultAssert => (
+                "len-only-result-assert",
+                Report::new(
+                    "test asserts only the length of a `Result`/response collection without checking element outcomes",
+                    *span,
+                    "length-only assertion on fallible results",
+                )
+                .help("Assert that every element succeeded rather than only checking `.len()`."),
+            ),
+            CompilerEvidence::OneSidedExpectedCheck => (
+                "one-sided-expected-check",
+                Report::new(
+                    "verifier checks expected keys with `.get()` without asserting equal collection lengths",
+                    *span,
+                    "extra actual entries are not detected",
+                )
+                .help("Assert `actual.len() == expected.len()` alongside the per-key check."),
+            ),
+            CompilerEvidence::VacuousOracleSkip => (
+                "vacuous-oracle-skip",
+                Report::new(
+                    "test or oracle `Err(_)` arm skips verification without checking the error",
+                    *span,
+                    "vacuous skip on error",
+                )
+                .help("Assert the expected error variant or record coverage instead of silently skipping."),
+            ),
+            CompilerEvidence::StringMatchedErrorInTest { error_ty } => (
+                "string-matched-error-in-test",
+                Report::new(
+                    format!("test matches formatted text of structured error `{error_ty}`"),
+                    *span,
+                    "string-matched error assertion",
+                )
+                .help("Match the error enum variant directly instead of asserting on `.to_string().contains(...)`."),
             ),
             CompilerEvidence::OptionBoundary { parameter, chain } => {
                 let mut report = Report::new("optionality passes through this call chain", *span, format!("`{parameter}` reaches the absence decision unchanged"))
