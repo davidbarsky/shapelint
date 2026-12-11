@@ -174,3 +174,53 @@ fn json_boundary_and_allow_suppression_are_honored() {
         "matches"
     );
 }
+
+#[test]
+fn biased_select_starvation_flags_timer_before_channel_in_loop() {
+    let source = r#"
+async fn bad() {
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(dur) => { renew().await; }
+            msg = rx.recv() => { handle(msg); }
+        }
+    }
+}
+
+async fn good_control_first() {
+    loop {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            msg = rx.recv() => { handle(msg); }
+            _ = tokio::time::sleep(dur) => { renew().await; }
+        }
+    }
+}
+
+async fn good_unbiased() {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => { renew().await; }
+            msg = rx.recv() => { handle(msg); }
+        }
+    }
+}
+
+async fn good_outside_loop() {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep(dur) => {}
+        _ = rx.recv() => {}
+    }
+}
+"#;
+    let findings = fixture("src/publisher.rs", source);
+    let hits: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.rule == "biased-select-starvation")
+        .collect();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].item, "fn bad");
+}

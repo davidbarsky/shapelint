@@ -71,6 +71,17 @@ pub enum CompilerEvidence {
         reason: String,
         constructors: Vec<Related>,
     },
+    UnsupervisedSpawn {
+        call: String,
+    },
+    WatchDropSkipsFinalValue,
+    ConcurrentTryDropsCleanup {
+        combinator: String,
+        cleanup: Related,
+    },
+    UnboundedBodyCollect {
+        method: String,
+    },
     OptionBoundary {
         parameter: String,
         chain: Vec<Related>,
@@ -305,6 +316,48 @@ pub fn lint_compiler(
                 .help("Split the phases into separate enums so this function only matches variants reachable in its phase.");
                 ("phase-bleed-variant", label_sites(report, constructors))
             }
+            CompilerEvidence::UnsupervisedSpawn { call } => (
+                "unsupervised-spawn",
+                Report::new(
+                    format!("`{call}` discards its `JoinHandle` without a lifecycle owner"),
+                    *span,
+                    "handle dropped here",
+                )
+                .help("Track the task in a `JoinSet`, store the `JoinHandle` for graceful shutdown, or supervise panics explicitly."),
+            ),
+            CompilerEvidence::WatchDropSkipsFinalValue => (
+                "watch-drop-skips-final-value",
+                Report::new(
+                    "`watch::Receiver::changed` error path exits without reading the final value",
+                    *span,
+                    "error path ignores last published state",
+                )
+                .help("Read `.borrow()` on `Err(_)` before concluding the sender closed, so a value published right before drop is not missed."),
+            ),
+            CompilerEvidence::ConcurrentTryDropsCleanup {
+                combinator,
+                cleanup,
+            } => {
+                let report = Report::new(
+                    format!("`{combinator}` drops sibling futures on the first error, bypassing async cleanup"),
+                    *span,
+                    "fail-fast combinator cancels siblings on error",
+                )
+                .help("Drain sibling futures with `for_each_concurrent` or `join_all` and run explicit cleanup, or move cleanup into a synchronous Drop guard.");
+                (
+                    "concurrent-try-drops-cleanup",
+                    label_sites(report, std::slice::from_ref(cleanup)),
+                )
+            }
+            CompilerEvidence::UnboundedBodyCollect { method } => (
+                "unbounded-body-collect",
+                Report::new(
+                    format!("`{method}` collects an unbounded stream into memory"),
+                    *span,
+                    "unbounded read into memory",
+                )
+                .help("Cap the stream with `.take(limit)` / `Limited` or validate a dominating size bound before collecting."),
+            ),
             CompilerEvidence::OptionBoundary { parameter, chain } => {
                 let mut report = Report::new("optionality passes through this call chain", *span, format!("`{parameter}` reaches the absence decision unchanged"))
                     .help("Handle absence at the outer boundary and pass the payload through these operations.");

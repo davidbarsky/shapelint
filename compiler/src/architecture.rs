@@ -1,3 +1,4 @@
+mod async_lifecycle;
 mod correlated_option_fields;
 mod exposed_validated_fields;
 mod field_leaks;
@@ -5,6 +6,7 @@ mod forwarded_fields;
 mod phase_bleed_variants;
 mod redundant_private_guards;
 mod tangles;
+mod unbounded_collect;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::{DefKind, Res};
@@ -25,6 +27,8 @@ pub(crate) fn findings(tcx: TyCtxt<'_>, sources: &Sources) -> Result<Vec<Located
     findings.extend(correlated_option_fields::findings(tcx, sources)?);
     findings.extend(redundant_private_guards::findings(tcx, sources)?);
     findings.extend(phase_bleed_variants::findings(tcx, sources)?);
+    findings.extend(async_lifecycle::findings(tcx, sources)?);
+    findings.extend(unbounded_collect::findings(tcx, sources)?);
     Ok(findings)
 }
 

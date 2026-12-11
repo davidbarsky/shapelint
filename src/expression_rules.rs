@@ -26,6 +26,7 @@ pub(crate) fn lint(sink: &mut Sink, file: &RustFile<'_>, boundary: JsonContext) 
         item: None,
         implementation: None,
         method: None,
+        loop_depth: 0,
     };
     visitor.visit_crate(file.krate);
 }
@@ -37,6 +38,7 @@ struct Expressions<'a, 'b, 'c> {
     item: Option<(Span, String)>,
     implementation: Option<String>,
     method: Option<String>,
+    loop_depth: usize,
 }
 
 impl Expressions<'_, '_, '_> {
@@ -211,6 +213,13 @@ impl<'ast> Visitor<'ast> for Expressions<'_, '_, '_> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         let previous = self.method.clone();
+        let in_loop = match &expr.kind {
+            ast::ExprKind::Loop(..) | ast::ExprKind::While(..) | ast::ExprKind::ForLoop(..) => {
+                self.loop_depth += 1;
+                Some(())
+            }
+            _ => None,
+        };
         match &expr.kind {
             ast::ExprKind::MethodCall(call) => {
                 let name = call.seg.ident.name.as_str();
@@ -246,6 +255,9 @@ impl<'ast> Visitor<'ast> for Expressions<'_, '_, '_> {
             _ => {}
         }
         visit::walk_expr(self, expr);
+        if let Some(()) = in_loop {
+            self.loop_depth -= 1;
+        }
         self.method = previous;
     }
 
@@ -274,7 +286,11 @@ impl<'ast> Visitor<'ast> for Expressions<'_, '_, '_> {
 
     fn visit_mac_call(&mut self, call: &'ast ast::MacCall) {
         if let Some(segment) = call.path.segments.last() {
-            self.macro_call(segment.ident.name.as_str(), call.path.span, "");
+            let name = segment.ident.name.as_str();
+            self.macro_call(name, call.path.span, "");
+            if name == "select" && self.loop_depth > 0 {
+                self.check_biased_select(call);
+            }
         }
         let tokens = tokens(&call.args.tokens);
         let pairs = tokens.windows(2).enumerate();
@@ -305,6 +321,132 @@ fn wildcard(pattern: &ast::Pat) -> Option<()> {
         ast::PatKind::Wild => Some(()),
         ast::PatKind::Paren(inner) => wildcard(inner),
         _ => None,
+    }
+}
+
+enum SelectArmKind {
+    Timer(rustc_span::Span),
+    Control(rustc_span::Span),
+}
+
+impl Expressions<'_, '_, '_> {
+    fn check_biased_select(&mut self, call: &ast::MacCall) {
+        let trees: Vec<&TokenTree> = call.args.tokens.iter().collect();
+        let [
+            TokenTree::Token(biased_tok, _),
+            TokenTree::Token(semi_tok, _),
+            rest @ ..,
+        ] = trees.as_slice()
+        else {
+            return;
+        };
+        let TokenKind::Ident(biased_name, _) = biased_tok.kind else {
+            return;
+        };
+        if biased_name.as_str() != "biased" || semi_tok.kind != TokenKind::Semi {
+            return;
+        }
+        let mut timer_arm = None;
+        let mut starved_control = None;
+        let mut arm_start = 0usize;
+        let mut index = 0usize;
+        while index < rest.len() {
+            if let TokenTree::Token(tok, _) = rest[index]
+                && tok.kind == TokenKind::FatArrow
+            {
+                let header = &rest[arm_start..index];
+                if let Some(kind) = classify_select_header(header) {
+                    match kind {
+                        SelectArmKind::Timer(span) => {
+                            if let None = timer_arm {
+                                timer_arm = Some(span);
+                            }
+                        }
+                        SelectArmKind::Control(span) => {
+                            if let (Some(_), None) = (timer_arm, starved_control) {
+                                starved_control = Some(span);
+                            }
+                        }
+                    }
+                }
+                index += 1;
+                if index < rest.len() {
+                    if let TokenTree::Delimited(_, _, rustc_ast::token::Delimiter::Brace, _) =
+                        rest[index]
+                    {
+                        index += 1;
+                    } else {
+                        while index < rest.len() {
+                            if let TokenTree::Token(sep, _) = rest[index]
+                                && sep.kind == TokenKind::Comma
+                            {
+                                index += 1;
+                                break;
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+                if index < rest.len()
+                    && let TokenTree::Token(sep, _) = rest[index]
+                    && sep.kind == TokenKind::Comma
+                {
+                    index += 1;
+                }
+                arm_start = index;
+                continue;
+            }
+            index += 1;
+        }
+        if let (Some(timer_span), Some(control_span)) = (timer_arm, starved_control) {
+            let report = Report::new(
+                "`biased` `select!` in a loop polls a timer arm ahead of a channel or cancellation arm",
+                self.file.span(biased_tok.span),
+                "biased polling order",
+            )
+            .label(self.file.span(timer_span), "periodic timer arm polled first")
+            .label(
+                self.file.span(control_span),
+                "channel or cancellation arm can starve behind it",
+            )
+            .help("Put shutdown and command-channel arms before periodic timers, or remove `biased;` for fair polling.");
+            self.emit("biased-select-starvation", call.path.span, report);
+        }
+    }
+}
+
+fn classify_select_header(header: &[&TokenTree]) -> Option<SelectArmKind> {
+    let mut flat = Vec::new();
+    for tree in header {
+        collect_tree_tokens(tree, &mut flat);
+    }
+    let eq_pos = flat.iter().position(|tok| tok.kind == TokenKind::Eq)?;
+    let future_tokens = &flat[eq_pos + 1..];
+    for tok in future_tokens {
+        let TokenKind::Ident(ident, _) = tok.kind else {
+            continue;
+        };
+        match ident.as_str() {
+            "sleep" | "sleep_until" | "tick" | "interval" | "timeout" => {
+                return Some(SelectArmKind::Timer(tok.span));
+            }
+            "recv" | "recv_many" | "cancelled" | "notified" | "changed" | "accept" => {
+                return Some(SelectArmKind::Control(tok.span));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_tree_tokens(tree: &TokenTree, out: &mut Vec<Token>) {
+    match tree {
+        TokenTree::Token(token, _) => out.push(*token),
+        TokenTree::Delimited(_, _, _, stream) => {
+            for inner in stream.iter() {
+                collect_tree_tokens(inner, out);
+            }
+        }
     }
 }
 

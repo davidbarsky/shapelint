@@ -96,6 +96,31 @@ pub const RULES: &[Rule] = &[
         summary: "an enum variant from another lifecycle phase or inaccessible module is matched as unreachable or dead (compiler driver only)",
     },
     Rule {
+        id: "unsupervised-spawn",
+        set: RuleSet::Lints,
+        summary: "spawned task handle is discarded without a lifecycle owner or shutdown join (compiler driver only)",
+    },
+    Rule {
+        id: "watch-drop-skips-final-value",
+        set: RuleSet::Lints,
+        summary: "watch::Receiver::changed error path exits without reading the final published value (compiler driver only)",
+    },
+    Rule {
+        id: "concurrent-try-drops-cleanup",
+        set: RuleSet::Lints,
+        summary: "try_for_each_concurrent or try_join_all can drop sibling futures before their async cleanup runs (compiler driver only)",
+    },
+    Rule {
+        id: "unbounded-body-collect",
+        set: RuleSet::Lints,
+        summary: "stream or body is collected into memory without a size cap or dominating length check (compiler driver only)",
+    },
+    Rule {
+        id: "biased-select-starvation",
+        set: RuleSet::Lints,
+        summary: "biased select! in a loop places a timer arm ahead of a channel or cancellation arm",
+    },
+    Rule {
         id: "correlated-state",
         set: RuleSet::Lints,
         summary: "constructed fields preserve an implication not encoded by their types",
