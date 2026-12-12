@@ -30,7 +30,7 @@ use crate::calls::Target;
 use crate::contracts::Encoding;
 use crate::contracts::graph::comparisons::Comparisons;
 use crate::contracts::tree::{
-    Binary, CallTarget, Collection, ConditionBuild, ExprBuild, Input, Leaf, Output, Root, Ternary,
+    Binary, CallTarget, Collection, ConditionBuild, ExprBuild, Input, Leaf, Root, Ternary,
     TextMatch, Token, Unary,
 };
 use crate::contracts::{Arithmetic, Condition, Expr, Interval, Join, Order, Truth};
@@ -967,21 +967,22 @@ impl<'g> Graph<'g> {
     }
 
     pub fn raise_expr(&self, expression: ExprId<'g>) -> Expr {
-        match self.raise(Root::Expr(expression)) {
-            Output::Expr(value) => value,
-            Output::Condition(_) => unreachable!("expression root"),
-        }
+        Root::build_expr(
+            expression,
+            |id| self.decompose_expr(id),
+            |id| self.decompose_condition(id),
+        )
     }
     pub fn raise_condition(&self, condition: ConditionId<'g>) -> Condition {
-        match self.raise(Root::Condition(condition)) {
-            Output::Condition(value) => value,
-            Output::Expr(_) => unreachable!("condition root"),
-        }
+        Root::build_condition(
+            condition,
+            |id| self.decompose_expr(id),
+            |id| self.decompose_condition(id),
+        )
     }
 
-    fn raise(&self, root: Root<ExprId<'g>, ConditionId<'g>>) -> Output {
-        root.build(
-            |id| match self[id] {
+    fn decompose_expr(&self, id: ExprId<'g>) -> ExprBuild<ExprId<'g>, ConditionId<'g>> {
+        match self[id] {
                 ExprNode::Serialized {
                     value,
                     def,
@@ -1063,8 +1064,11 @@ impl<'g> Graph<'g> {
                     self.expression_sequences.iter(args).copied().collect(),
                     origin.map(|origin| self.values.export_origin(origin)),
                 ),
-            },
-            |id| match self[id] {
+            }
+    }
+
+    fn decompose_condition(&self, id: ConditionId<'g>) -> ConditionBuild<ExprId<'g>> {
+        match self[id] {
                 ConditionNode::Unknown => ConditionBuild::Unknown,
                 ConditionNode::Compare(order, left, right) => {
                     ConditionBuild::Compare(order, left, right)
@@ -1077,8 +1081,7 @@ impl<'g> Graph<'g> {
                     self.tree_target(target),
                     self.expression_sequences.iter(args).copied().collect(),
                 ),
-            },
-        )
+            }
     }
 
     fn tree_target(&self, target: TargetNode<'g>) -> CallTarget<ExprId<'g>> {

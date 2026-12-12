@@ -562,19 +562,19 @@ impl<'g> Linked<'g> {
                         .guards
                         .iter()
                         .map(|(index, fact)| {
-                            states::describe(tcx, construction.owner.definition, *index, *fact)
+                            states::describe(tcx, construction.owner.definition(), *index, *fact)
                         })
                         .collect::<Vec<_>>()
                         .join(" and ");
                     let actual = states::describe(
                         tcx,
-                        construction.owner.definition,
+                        construction.owner.definition(),
                         invariant.field,
                         states::Fact::Variant(*actual),
                     );
                     let required = states::describe(
                         tcx,
-                        construction.owner.definition,
+                        construction.owner.definition(),
                         invariant.field,
                         states::Fact::Variant(invariant.required),
                     );

@@ -1007,18 +1007,14 @@ impl<'g> Values<'g> {
         })
     }
     pub fn export_type(&self, id: TypeId<'g>) -> Type {
-        match self.export(OutputId::Type(id)) {
-            Output::Type(t) => t,
-            Output::Generic(_) => unreachable!("type root"),
-        }
+        let (mut types, _) = self.export_stacks(OutputId::Type(id));
+        types.pop().expect("type root produces one type")
     }
     pub fn export_generic(&self, id: GenericId<'g>) -> Generic {
-        match self.export(OutputId::Generic(id)) {
-            Output::Generic(g) => g,
-            Output::Type(_) => unreachable!("generic root"),
-        }
+        let (_, mut generics) = self.export_stacks(OutputId::Generic(id));
+        generics.pop().expect("generic root produces one generic")
     }
-    fn export(&self, root: OutputId<'g>) -> Output {
+    fn export_stacks(&self, root: OutputId<'g>) -> (Vec<Type>, Vec<Generic>) {
         let children = |id, work: &mut Vec<(OutputId<'g>, bool)>| match id {
             OutputId::Type(id) => match self[id] {
                 TypeNode::Slice(t) | TypeNode::Ref(_, t) | TypeNode::RawPtr(_, t) => {
@@ -1051,7 +1047,7 @@ impl<'g> Values<'g> {
                 GenericNode::Lifetime | GenericNode::Parameter(_) | GenericNode::Unknown => {}
             },
         };
-        let build = |id, outputs: &mut Vec<Output>| match id {
+        let build = |id, types: &mut Vec<Type>, generics: &mut Vec<Generic>| match id {
             OutputId::Type(id) => {
                 let node = match self[id] {
                     TypeNode::Unknown => Type::Unknown,
@@ -1063,25 +1059,35 @@ impl<'g> Values<'g> {
                     TypeNode::Float(n) => Type::Float(n),
                     TypeNode::Str => Type::Str,
                     TypeNode::Never => Type::Never,
-                    TypeNode::Slice(_) => Type::Slice(Box::new(pop_type(outputs))),
+                    TypeNode::Slice(_) => {
+                        Type::Slice(Box::new(types.pop().expect("slice element type")))
+                    }
                     TypeNode::Array(_, _) => {
-                        let g = pop_generic(outputs);
-                        let t = pop_type(outputs);
+                        let g = generics.pop().expect("array length generic");
+                        let t = types.pop().expect("array element type");
                         Type::Array(Box::new(t), Box::new(g))
                     }
                     TypeNode::Tuple(ts) => {
                         let n = self.type_lists.len(ts.0);
-                        let mut ts: Vec<_> = (0..n).map(|_| pop_type(outputs)).collect();
+                        let mut ts: Vec<_> = (0..n)
+                            .map(|_| types.pop().expect("tuple element type"))
+                            .collect();
                         ts.reverse();
                         Type::Tuple(ts)
                     }
-                    TypeNode::Ref(m, _) => Type::Ref(m, Box::new(pop_type(outputs))),
-                    TypeNode::RawPtr(m, _) => Type::RawPtr(m, Box::new(pop_type(outputs))),
+                    TypeNode::Ref(m, _) => {
+                        Type::Ref(m, Box::new(types.pop().expect("ref inner type")))
+                    }
+                    TypeNode::RawPtr(m, _) => {
+                        Type::RawPtr(m, Box::new(types.pop().expect("raw ptr inner type")))
+                    }
                     TypeNode::Adt(def, gs)
                     | TypeNode::Function(def, gs)
                     | TypeNode::Closure(def, gs) => {
                         let n = self.generic_lists.len(gs.0);
-                        let mut args: Vec<_> = (0..n).map(|_| pop_generic(outputs)).collect();
+                        let mut args: Vec<_> = (0..n)
+                            .map(|_| generics.pop().expect("nominal generic arg"))
+                            .collect();
                         args.reverse();
                         match self[id] {
                             TypeNode::Adt(..) => Type::Adt(def, args),
@@ -1091,35 +1097,38 @@ impl<'g> Values<'g> {
                         }
                     }
                 };
-                Output::Type(node)
+                types.push(node);
             }
             OutputId::Generic(id) => {
                 let node = match self[id] {
                     GenericNode::Lifetime => Generic::Lifetime,
-                    GenericNode::Type(_) => Generic::Type(pop_type(outputs)),
+                    GenericNode::Type(_) => {
+                        Generic::Type(types.pop().expect("generic type arg"))
+                    }
                     GenericNode::Const { value, .. } => Generic::Const {
                         value,
-                        ty: pop_type(outputs),
+                        ty: types.pop().expect("const generic type"),
                     },
                     GenericNode::Parameter(n) => Generic::Parameter(n),
                     GenericNode::Unknown => Generic::Unknown,
                 };
-                Output::Generic(node)
+                generics.push(node);
             }
         };
         let mut work = Vec::new();
-        let mut outputs = Vec::new();
+        let mut types = Vec::new();
+        let mut generics = Vec::new();
         children(root, &mut work);
         while let Some((id, ready)) = work.pop() {
             if ready {
-                let value = build(id, &mut outputs);
-                outputs.push(value);
+                build(id, &mut types, &mut generics);
             } else {
                 work.push((id, true));
                 children(id, &mut work);
             }
         }
-        build(root, &mut outputs)
+        build(root, &mut types, &mut generics);
+        (types, generics)
     }
 }
 /// Reuses rustc captures within one compiler context and branded value owner.
@@ -1371,20 +1380,4 @@ enum Input<'a> {
 enum OutputId<'g> {
     Type(TypeId<'g>),
     Generic(GenericId<'g>),
-}
-enum Output {
-    Type(Type),
-    Generic(Generic),
-}
-fn pop_type(outputs: &mut Vec<Output>) -> Type {
-    match outputs.pop() {
-        Some(Output::Type(t)) => t,
-        _ => unreachable!("type child"),
-    }
-}
-fn pop_generic(outputs: &mut Vec<Output>) -> Generic {
-    match outputs.pop() {
-        Some(Output::Generic(g)) => g,
-        _ => unreachable!("generic child"),
-    }
 }

@@ -385,10 +385,17 @@ impl From<&Generic> for TypeKey {
 
 impl Clone for Type {
     fn clone(&self) -> Self {
-        match TypeOutput::from(TypeKey::from(self)) {
-            TypeOutput::Type(ty) => ty,
-            TypeOutput::Generic(_) => unreachable!("the clone root is a type"),
+        let TypeKey(snapshot) = TypeKey::from(self);
+        let key = *snapshot;
+        let mut builder = TypeBuilder::default();
+        let children = key.children.into_iter().rev();
+        for token in children {
+            let child = builder.assemble(token);
+            builder.values.push(child);
         }
+        let root = builder.assemble(key.root);
+        builder.values.push(root);
+        builder.take_type()
     }
 }
 impl PartialEq for Type {
@@ -407,10 +414,17 @@ impl Hash for Type {
 
 impl Clone for Generic {
     fn clone(&self) -> Self {
-        match TypeOutput::from(TypeKey::from(self)) {
-            TypeOutput::Generic(arg) => arg,
-            TypeOutput::Type(_) => unreachable!("the clone root is a generic argument"),
+        let TypeKey(snapshot) = TypeKey::from(self);
+        let key = *snapshot;
+        let mut builder = TypeBuilder::default();
+        let children = key.children.into_iter().rev();
+        for token in children {
+            let child = builder.assemble(token);
+            builder.values.push(child);
         }
+        let root = builder.assemble(key.root);
+        builder.values.push(root);
+        builder.take_generic()
     }
 }
 impl PartialEq for Generic {

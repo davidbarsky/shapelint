@@ -604,6 +604,153 @@ impl<'a, 'p, 'g> Queries<'a, 'p, 'g> {
             projection,
         })
     }
+
+    async fn execute_prefix(
+        session: &crate::contracts::schedule::Session<'_, Self>,
+        query: Query<'g>,
+        prefix: AlternativeId<'g>,
+    ) -> Result<Effect, CapacityError> {
+        let (previous, value) = session.with(|engine| {
+            let prefix = &engine.graph[prefix];
+            (prefix.previous, prefix.value)
+        });
+        let previous = match previous {
+            Some(previous) => Some(
+                session
+                    .query(Query {
+                        subject: Subject::Prefix(previous),
+                        ..query
+                    })
+                    .await?,
+            ),
+            None => None,
+        };
+        if let (Demand::Witness, Some(effect @ Effect::Dirty(..))) = (query.demand, previous) {
+            return Ok(effect);
+        }
+        let next = session
+            .query(Query {
+                subject: Subject::Flow(value),
+                ..query
+            })
+            .await?;
+        Ok(match (query.demand, previous) {
+            (Demand::Effect, Some(previous)) => previous.join(next),
+            (Demand::Witness, _) | (Demand::Effect, None) => next,
+        })
+    }
+
+    async fn execute_select(
+        session: &crate::contracts::schedule::Session<'_, Self>,
+        query: Query<'g>,
+        condition: ConditionId<'g>,
+        yes: FlowId<'g>,
+        no: FlowId<'g>,
+    ) -> Result<Effect, CapacityError> {
+        let truth = session.with(|engine| {
+            engine
+                .graph
+                .prove_in_context(condition, query.guards)
+                .map(Truth::from)
+        })?;
+        match truth {
+            Truth::Proven => {
+                session
+                    .query(Query {
+                        subject: Subject::Flow(yes),
+                        ..query
+                    })
+                    .await
+            }
+            Truth::Refuted => {
+                session
+                    .query(Query {
+                        subject: Subject::Flow(no),
+                        ..query
+                    })
+                    .await
+            }
+            Truth::Unknown(_) => {
+                let (selected, otherwise) = match query.demand {
+                    Demand::Effect => (query.guards, query.guards),
+                    Demand::Witness => session.with(|engine| {
+                        let negated = engine.graph.negate(condition)?;
+                        Ok((
+                            GuardContextId(engine.graph.push(query.guards.0, condition)?),
+                            GuardContextId(engine.graph.push(query.guards.0, negated)?),
+                        ))
+                    })?,
+                };
+                let yes = session
+                    .query(Query {
+                        subject: Subject::Flow(yes),
+                        guards: selected,
+                        ..query
+                    })
+                    .await?;
+                match (query.demand, yes) {
+                    (Demand::Witness, effect @ Effect::Dirty(..)) => Ok(effect),
+                    (demand, yes) => {
+                        let no = session
+                            .query(Query {
+                                subject: Subject::Flow(no),
+                                guards: otherwise,
+                                ..query
+                            })
+                            .await?;
+                        Ok(match demand {
+                            Demand::Effect => yes.join(no),
+                            Demand::Witness => no,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute_call(
+        session: &crate::contracts::schedule::Session<'_, Self>,
+        query: Query<'g>,
+        callee: DefId,
+        argument: usize,
+        input: FlowId<'g>,
+    ) -> Result<Effect, CapacityError> {
+        if let Demand::Witness = query.demand {
+            return session
+                .query(Query {
+                    demand: Demand::Effect,
+                    ..query
+                })
+                .await;
+        }
+        let returned = session.with(|engine| {
+            engine
+                .returns
+                .get(&(callee, query.name, argument))
+                .map(|prefix| (*prefix, engine.empty))
+        });
+        let Some((prefix, guards)) = returned else {
+            return Ok(Effect::Unknown);
+        };
+        let effect = session
+            .query(Query {
+                subject: Subject::Prefix(prefix),
+                guards,
+                ..query
+            })
+            .await?;
+        match effect {
+            Effect::Unchanged => {
+                session
+                    .query(Query {
+                        subject: Subject::Flow(input),
+                        ..query
+                    })
+                    .await
+            }
+            effect => Ok(effect),
+        }
+    }
 }
 
 impl<'p, 'g> crate::contracts::schedule::Engine for Queries<'_, 'p, 'g> {
@@ -660,157 +807,32 @@ impl<'p, 'g> crate::contracts::schedule::Engine for Queries<'_, 'p, 'g> {
         })?;
         let query = Query { guards, ..query };
         let flow = match query.subject {
-            Subject::Prefix(prefix) => {
-                let (previous, value) = session.with(|engine| {
-                    let prefix = &engine.graph[prefix];
-                    (prefix.previous, prefix.value)
-                });
-                let previous = match previous {
-                    Some(previous) => Some(
-                        session
-                            .query(Query {
-                                subject: Subject::Prefix(previous),
-                                ..query
-                            })
-                            .await?,
-                    ),
-                    None => None,
-                };
-                if let (Demand::Witness, Some(effect @ Effect::Dirty(..))) =
-                    (query.demand, previous)
-                {
-                    return Ok(effect);
-                }
-                let next = session
-                    .query(Query {
-                        subject: Subject::Flow(value),
-                        ..query
-                    })
-                    .await?;
-                return Ok(match (query.demand, previous) {
-                    (Demand::Effect, Some(previous)) => previous.join(next),
-                    (Demand::Witness, _) | (Demand::Effect, None) => next,
-                });
-            }
+            Subject::Prefix(prefix) => return Self::execute_prefix(&session, query, prefix).await,
             Subject::Flow(flow) => session.with(|engine| engine.graph[flow].clone()),
         };
-        Ok(match flow {
-            Flow::Incoming => Effect::Unchanged,
-            Flow::Unknown => Effect::Unknown,
-            Flow::Ready => Effect::Ready,
-            Flow::Dirty { def, span } => Effect::Dirty(def, span),
-            Flow::Alternatives(None) => Effect::Unknown,
+        match flow {
+            Flow::Incoming => Ok(Effect::Unchanged),
+            Flow::Unknown => Ok(Effect::Unknown),
+            Flow::Ready => Ok(Effect::Ready),
+            Flow::Dirty { def, span } => Ok(Effect::Dirty(def, span)),
+            Flow::Alternatives(None) => Ok(Effect::Unknown),
             Flow::Alternatives(Some(prefix)) => {
                 session
                     .query(Query {
                         subject: Subject::Prefix(prefix),
                         ..query
                     })
-                    .await?
+                    .await
             }
             Flow::Select(condition, yes, no) => {
-                let truth = session.with(|engine| {
-                    engine
-                        .graph
-                        .prove_in_context(condition, query.guards)
-                        .map(Truth::from)
-                })?;
-                match truth {
-                    Truth::Proven => {
-                        session
-                            .query(Query {
-                                subject: Subject::Flow(yes),
-                                ..query
-                            })
-                            .await?
-                    }
-                    Truth::Refuted => {
-                        session
-                            .query(Query {
-                                subject: Subject::Flow(no),
-                                ..query
-                            })
-                            .await?
-                    }
-                    Truth::Unknown(_) => {
-                        let (selected, otherwise) = match query.demand {
-                            Demand::Effect => (query.guards, query.guards),
-                            Demand::Witness => session.with(|engine| {
-                                let negated = engine.graph.negate(condition)?;
-                                Ok((
-                                    GuardContextId(engine.graph.push(query.guards.0, condition)?),
-                                    GuardContextId(engine.graph.push(query.guards.0, negated)?),
-                                ))
-                            })?,
-                        };
-                        let yes = session
-                            .query(Query {
-                                subject: Subject::Flow(yes),
-                                guards: selected,
-                                ..query
-                            })
-                            .await?;
-                        match (query.demand, yes) {
-                            (Demand::Witness, effect @ Effect::Dirty(..)) => effect,
-                            (demand, yes) => {
-                                let no = session
-                                    .query(Query {
-                                        subject: Subject::Flow(no),
-                                        guards: otherwise,
-                                        ..query
-                                    })
-                                    .await?;
-                                match demand {
-                                    Demand::Effect => yes.join(no),
-                                    Demand::Witness => no,
-                                }
-                            }
-                        }
-                    }
-                }
+                Self::execute_select(&session, query, condition, yes, no).await
             }
             Flow::Call {
                 callee,
                 argument,
                 input,
-            } => {
-                if let Demand::Witness = query.demand {
-                    return session
-                        .query(Query {
-                            demand: Demand::Effect,
-                            ..query
-                        })
-                        .await;
-                }
-                let returned = session.with(|engine| {
-                    engine
-                        .returns
-                        .get(&(callee, query.name, argument))
-                        .map(|prefix| (*prefix, engine.empty))
-                });
-                let Some((prefix, guards)) = returned else {
-                    return Ok(Effect::Unknown);
-                };
-                let effect = session
-                    .query(Query {
-                        subject: Subject::Prefix(prefix),
-                        guards,
-                        ..query
-                    })
-                    .await?;
-                match effect {
-                    Effect::Unchanged => {
-                        session
-                            .query(Query {
-                                subject: Subject::Flow(input),
-                                ..query
-                            })
-                            .await?
-                    }
-                    effect => effect,
-                }
-            }
-        })
+            } => Self::execute_call(&session, query, callee, argument, input).await,
+        }
     }
 }
 

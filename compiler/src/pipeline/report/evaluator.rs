@@ -4218,66 +4218,18 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
 
     async fn step(&self, query: &Query<'g>) -> Step<Answer<'g>> {
         match query {
-            Query::Reduced(values, guards) => {
-                let result = match self
-                    .session
-                    .with(|engine| engine.graph.argument_prefix(*values))?
-                {
-                    None => None,
-                    Some((prefix, value)) => {
-                        let Answer::Reduced(previous) = self
-                            .session
-                            .query(Query::Reduced(prefix, *guards))
-                            .await?
-                            .value
-                        else {
-                            unreachable!("ordered reduction query result");
-                        };
-                        let value = self.expression(value, *guards).await?;
-                        Some(match previous {
-                            Some(previous) => self
-                                .session
-                                .with(|engine| engine.graph.join(previous, value, Join::Hull))?,
-                            None => value,
-                        })
-                    }
-                };
-                Ok(Answer::Reduced(result))
-            }
+            Query::Reduced(values, guards) => self
+                .step_reduced(*values, *guards)
+                .await
+                .map(Answer::Reduced),
             Query::ChoiceTargets(root, target, arguments, guards) => self
                 .step_choice_targets(*root, *target, *arguments, *guards)
                 .await
                 .map(Answer::Targets),
-            Query::ChoiceCompletes(root, guards) => {
-                let result = match self.session.with(|engine| engine.graph[*root].node) {
-                    ChoiceNode::Value(value) => self.completes(value, *guards).await?,
-                    ChoiceNode::Branch(left, right) => {
-                        let Answer::Completes(left) = self
-                            .session
-                            .query(Query::ChoiceCompletes(left, *guards))
-                            .await?
-                            .value
-                        else {
-                            unreachable!("choice completion query result");
-                        };
-                        match left {
-                            Completion::Possible => Completion::Possible,
-                            Completion::Never => {
-                                let Answer::Completes(right) = self
-                                    .session
-                                    .query(Query::ChoiceCompletes(right, *guards))
-                                    .await?
-                                    .value
-                                else {
-                                    unreachable!("choice completion query result");
-                                };
-                                right
-                            }
-                        }
-                    }
-                };
-                Ok(Answer::Completes(result))
-            }
+            Query::ChoiceCompletes(root, guards) => self
+                .step_choice_completes(*root, *guards)
+                .await
+                .map(Answer::Completes),
             Query::Expression(value, guards) => self
                 .step_expression(*value, *guards)
                 .await
@@ -4323,19 +4275,10 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
                 .step_requirement_plans(*sequence, *operation)
                 .await
                 .map(Answer::ResolvedRequirements),
-            Query::Materialized(target, arguments, guards, basis, span) => {
-                let call = CallNode {
-                    basis: match basis {
-                        CheckBasis::Expression => CheckBasis::Expression,
-                        CheckBasis::ControlFlow(basis) => CheckBasis::ControlFlow(basis.0),
-                    },
-                    target: target.clone(),
-                    arguments: arguments.0,
-                    guards: guards.0,
-                    span: *span,
-                };
-                self.step_materialized(&call).await.map(Answer::Calls)
-            }
+            Query::Materialized(target, arguments, guards, basis, span) => self
+                .step_materialized_query(target, *arguments, *guards, basis, *span)
+                .await
+                .map(Answer::Calls),
             Query::Contextual(callable, arguments) => self
                 .step_contextual(*callable, &arguments.0)
                 .await
@@ -4343,200 +4286,164 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
         }
     }
 
-    async fn step_expression(
+    async fn step_reduced(
         &self,
-        expression: ExprId<'g>,
+        values: ArgumentContextId<'g>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Option<ExprId<'g>>> {
+        let Some((prefix, value)) = self
+            .session
+            .with(|engine| engine.graph.argument_prefix(values))?
+        else {
+            return Ok(None);
+        };
+        let Answer::Reduced(previous) = self
+            .session
+            .query(Query::Reduced(prefix, guards))
+            .await?
+            .value
+        else {
+            unreachable!("ordered reduction query result");
+        };
+        let value = self.expression(value, guards).await?;
+        Ok(Some(match previous {
+            Some(previous) => self
+                .session
+                .with(|engine| engine.graph.join(previous, value, Join::Hull))?,
+            None => value,
+        }))
+    }
+
+    async fn step_choice_completes(
+        &self,
+        root: ChoiceId<'g>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Completion> {
+        match self.session.with(|engine| engine.graph[root].node) {
+            ChoiceNode::Value(value) => self.completes(value, guards).await,
+            ChoiceNode::Branch(left, right) => {
+                let Answer::Completes(left) = self
+                    .session
+                    .query(Query::ChoiceCompletes(left, guards))
+                    .await?
+                    .value
+                else {
+                    unreachable!("choice completion query result");
+                };
+                match left {
+                    Completion::Possible => Ok(Completion::Possible),
+                    Completion::Never => {
+                        let Answer::Completes(right) = self
+                            .session
+                            .query(Query::ChoiceCompletes(right, guards))
+                            .await?
+                            .value
+                        else {
+                            unreachable!("choice completion query result");
+                        };
+                        Ok(right)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn step_expressions(
+        &self,
+        values: Sequence<'g, ExprId<'g>>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Sequence<'g, ExprId<'g>>> {
+        let mut resolved = Vec::new();
+        let mut inputs = self.session.with(|engine| engine.graph.scan(values));
+        while let Some(value) = inputs.next() {
+            resolved.push(self.expression(value, guards).await?);
+        }
+        Ok(self.session.with(|engine| {
+            crate::sequence::Sequences::from_iter(engine.graph.as_mut(), resolved)
+        })?)
+    }
+
+    async fn step_expression_select(
+        &self,
+        condition: ConditionId<'g>,
+        yes: ExprId<'g>,
+        no: ExprId<'g>,
         guards: GuardContextId<'g>,
     ) -> Step<ExprId<'g>> {
-        let node = match self.session.with(|engine| engine.graph[expression].clone()) {
-            ExprNode::Select(condition, yes, no) => {
-                let condition = self.condition(condition, guards).await?;
-                return match self
+        let condition = self.condition(condition, guards).await?;
+        match self
+            .session
+            .with(|engine| engine.truth(condition, guards))?
+        {
+            Truth::Proven => self.expression(yes, guards).await,
+            Truth::Refuted => self.expression(no, guards).await,
+            Truth::Unknown(_) => {
+                let yes = self.expression(yes, guards).await?;
+                let no = self.expression(no, guards).await?;
+                Ok(self.session.with(|engine| {
+                    engine
+                        .graph
+                        .intern_expr(ExprNode::Select(condition, yes, no))
+                })?)
+            }
+        }
+    }
+
+    async fn step_expression_call(
+        &self,
+        target: TargetNode<'g>,
+        arguments: Sequence<'g, ExprId<'g>>,
+        origin: Option<OriginId<'g>>,
+        guards: GuardContextId<'g>,
+    ) -> Step<ExprId<'g>> {
+        let fallback = self.session.with(|engine| {
+            engine.graph.intern_expr(match &origin {
+                Some(origin) => ExprNode::Opaque(*origin),
+                None => ExprNode::Unknown,
+            })
+        })?;
+        if let TargetNode::Direct(callable) = target
+            && let Dispatch::Item = self.session.with(|engine| engine.graph[callable]).dispatch
+            && !self
+                .session
+                .with(|engine| engine.bodies.contains_key(&engine.graph[callable].def))
+        {
+            return Ok(fallback);
+        }
+        let arguments = self.step_expressions(arguments, guards).await?;
+        let Some(targets) = self.targets(target, &arguments, guards).await? else {
+            return Ok(fallback);
+        };
+        let mut result = None;
+        let mut targets = self
+            .session
+            .with(|engine| crate::sequence::Cursor::from((&engine.target_lists, targets)));
+        while let Some((instance, arguments)) = self
+            .session
+            .with(|engine| targets.next(&engine.target_lists).copied())
+        {
+            let value = self
+                .returned(instance, &arguments, origin.as_ref(), guards)
+                .await?;
+            result = Some(match result {
+                Some(previous) => self
                     .session
-                    .with(|engine| engine.truth(condition, guards))?
-                {
-                    Truth::Proven => self.expression(yes, guards).await,
-                    Truth::Refuted => self.expression(no, guards).await,
-                    Truth::Unknown(_) => {
-                        let yes = self.expression(yes, guards).await?;
-                        let no = self.expression(no, guards).await?;
-                        Ok(self.session.with(|engine| {
-                            engine
-                                .graph
-                                .intern_expr(ExprNode::Select(condition, yes, no))
-                        })?)
-                    }
-                };
-            }
-            ExprNode::Function(instance) => ExprNode::Function(
-                self.session
-                    .with(|engine| engine.captures.resolve_instance(instance))?,
-            ),
-            ExprNode::Typed(ty, value) => {
-                let value = self.expression(value, guards).await?;
-                return Ok(self.session.with(|engine| engine.graph.typed(ty, value))?);
-            }
-            ExprNode::Alternatives(root) => {
-                let Some(root) = root else {
-                    return Ok(self
-                        .session
-                        .with(|engine| engine.graph.intern_expr(ExprNode::Unknown))?);
-                };
-                let query = self.session.with(|engine| {
-                    let values = engine.graph[root].values.clone();
-                    Ok::<_, CapacityError>(Query::Reduced(ArgumentContextId::from(values), guards))
-                })?;
-                let Answer::Reduced(result) = self.session.query(query).await?.value else {
-                    unreachable!("ordered reduction query result");
-                };
-                return Ok(match result {
-                    Some(value) => value,
-                    None => self
-                        .session
-                        .with(|engine| engine.graph.intern_expr(ExprNode::Unknown))?,
-                });
-            }
-            ExprNode::Global(instance) => {
-                let empty = crate::sequence::Sequence::EMPTY;
-                return self.returned(instance, &empty, None, guards).await;
-            }
-            ExprNode::Call(target, arguments, origin) => {
-                let fallback = self.session.with(|engine| {
-                    engine.graph.intern_expr(match &origin {
-                        Some(origin) => ExprNode::Opaque(*origin),
-                        None => ExprNode::Unknown,
-                    })
-                })?;
-                if let TargetNode::Direct(callable) = target
-                    && let Dispatch::Item =
-                        self.session.with(|engine| engine.graph[callable]).dispatch
-                    && !self
-                        .session
-                        .with(|engine| engine.bodies.contains_key(&engine.graph[callable].def))
-                {
-                    return Ok(fallback);
-                }
-                let mut resolved = Vec::new();
-                let mut inputs = self.session.with(|engine| engine.graph.scan(arguments));
-                while let Some(argument) = inputs.next() {
-                    resolved.push(self.expression(argument, guards).await?);
-                }
-                let arguments = self.session.with(|engine| {
-                    crate::sequence::Sequences::from_iter(engine.graph.as_mut(), resolved)
-                })?;
-                let Some(targets) = self.targets(target, &arguments, guards).await? else {
-                    return Ok(fallback);
-                };
-                let mut result = None;
-                let mut targets = self
-                    .session
-                    .with(|engine| crate::sequence::Cursor::from((&engine.target_lists, targets)));
-                while let Some((instance, arguments)) = self
-                    .session
-                    .with(|engine| targets.next(&engine.target_lists).copied())
-                {
-                    let value = self
-                        .returned(instance, &arguments, origin.as_ref(), guards)
-                        .await?;
-                    result = Some(match result {
-                        Some(previous) => self
-                            .session
-                            .with(|engine| engine.graph.join(previous, value, Join::Hull))?,
-                        None => value,
-                    });
-                }
-                return Ok(match result {
-                    Some(value) => value,
-                    None => fallback,
-                });
-            }
-            ExprNode::Field(base, index) => {
-                let base = self.expression(base, guards).await?;
-                return Ok(self
-                    .session
-                    .with(|engine| engine.graph.field(base, index))?);
-            }
-            ExprNode::Element(base, index) => {
-                let base = self.expression(base, guards).await?;
-                let index = self.expression(index, guards).await?;
-                if let (ExprNode::Aggregate(fields), ExprNode::Number(index)) = (
-                    &self.session.with(|engine| engine.graph[base].clone()),
-                    &self.session.with(|engine| engine.graph[index].clone()),
-                ) {
-                    let value = self.session.with(|engine| {
-                        let arena: &crate::sequence::Sequences<'_, ExprId<'_>> =
-                            engine.graph.as_ref();
-                        if *index < arena.len(*fields) as u128 {
-                            arena.get(*fields, *index as usize).copied()
-                        } else {
-                            None
-                        }
-                    });
-                    return Ok(match value {
-                        Some(value) => value,
-                        None => self
-                            .session
-                            .with(|engine| engine.graph.intern_expr(ExprNode::Unknown))?,
-                    });
-                }
-                ExprNode::Element(base, index)
-            }
-            ExprNode::Closure(def, values) => {
-                let mut resolved = Vec::new();
-                let mut inputs = self.session.with(|engine| engine.graph.scan(values));
-                while let Some(value) = inputs.next() {
-                    resolved.push(self.expression(value, guards).await?);
-                }
-                let resolved = self.session.with(|engine| {
-                    crate::sequence::Sequences::from_iter(engine.graph.as_mut(), resolved)
-                })?;
-                ExprNode::Closure(def, resolved)
-            }
-            ExprNode::Aggregate(values) => {
-                let mut resolved = Vec::new();
-                let mut inputs = self.session.with(|engine| engine.graph.scan(values));
-                while let Some(value) = inputs.next() {
-                    resolved.push(self.expression(value, guards).await?);
-                }
-                let resolved = self.session.with(|engine| {
-                    crate::sequence::Sequences::from_iter(engine.graph.as_mut(), resolved)
-                })?;
-                ExprNode::Aggregate(resolved)
-            }
-            ExprNode::Variant(def, variant, values) => {
-                let mut resolved = Vec::new();
-                let mut inputs = self.session.with(|engine| engine.graph.scan(values));
-                while let Some(value) = inputs.next() {
-                    resolved.push(self.expression(value, guards).await?);
-                }
-                let resolved = self.session.with(|engine| {
-                    crate::sequence::Sequences::from_iter(engine.graph.as_mut(), resolved)
-                })?;
-                ExprNode::Variant(def, variant, resolved)
-            }
-            ExprNode::Arithmetic(op, left, right) => {
-                let left = self.expression(left, guards).await?;
-                let right = self.expression(right, guards).await?;
-                match (
-                    op,
-                    &self.session.with(|engine| engine.graph[left].clone()),
-                    &self.session.with(|engine| engine.graph[right].clone()),
-                ) {
-                    (Arithmetic::Subtract(_), ExprNode::Number(left), ExprNode::Number(right))
-                        if let Some(difference) = left.checked_sub(*right) =>
-                    {
-                        ExprNode::Number(difference)
-                    }
-                    (
-                        Arithmetic::WrappingSubtract(bits),
-                        ExprNode::Number(left),
-                        ExprNode::Number(right),
-                    ) => ExprNode::Number(
-                        left.wrapping_sub(*right) & (u128::MAX >> (u128::BITS as u64 - bits)),
-                    ),
-                    _ => ExprNode::Arithmetic(op, left, right),
-                }
-            }
+                    .with(|engine| engine.graph.join(previous, value, Join::Hull))?,
+                None => value,
+            });
+        }
+        Ok(match result {
+            Some(value) => value,
+            None => fallback,
+        })
+    }
+
+    async fn step_expression_text(
+        &self,
+        node: ExprNode<'g>,
+        guards: GuardContextId<'g>,
+    ) -> Step<ExprNode<'g>> {
+        Ok(match node {
             ExprNode::Trimmed(base) => {
                 let base = self.expression(base, guards).await?;
                 match &self.session.with(|engine| engine.graph[base].clone()) {
@@ -4604,6 +4511,78 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
                 start: self.expression(start, guards).await?,
                 length: self.expression(length, guards).await?,
             }),
+            ExprNode::Slice { text, start, end } => ExprNode::Slice {
+                text: self.expression(text, guards).await?,
+                start: self.expression(start, guards).await?,
+                end: self.expression(end, guards).await?,
+            },
+            other => other,
+        })
+    }
+
+    async fn step_expression_compound(
+        &self,
+        node: ExprNode<'g>,
+        guards: GuardContextId<'g>,
+    ) -> Step<ExprId<'g>> {
+        let node = match node {
+            ExprNode::Element(base, index) => {
+                let base = self.expression(base, guards).await?;
+                let index = self.expression(index, guards).await?;
+                if let (ExprNode::Aggregate(fields), ExprNode::Number(index)) = (
+                    &self.session.with(|engine| engine.graph[base].clone()),
+                    &self.session.with(|engine| engine.graph[index].clone()),
+                ) {
+                    let value = self.session.with(|engine| {
+                        let arena: &crate::sequence::Sequences<'_, ExprId<'_>> =
+                            engine.graph.as_ref();
+                        if *index < arena.len(*fields) as u128 {
+                            arena.get(*fields, *index as usize).copied()
+                        } else {
+                            None
+                        }
+                    });
+                    return Ok(match value {
+                        Some(value) => value,
+                        None => self
+                            .session
+                            .with(|engine| engine.graph.intern_expr(ExprNode::Unknown))?,
+                    });
+                }
+                ExprNode::Element(base, index)
+            }
+            ExprNode::Closure(def, values) => {
+                ExprNode::Closure(def, self.step_expressions(values, guards).await?)
+            }
+            ExprNode::Aggregate(values) => {
+                ExprNode::Aggregate(self.step_expressions(values, guards).await?)
+            }
+            ExprNode::Variant(def, variant, values) => {
+                ExprNode::Variant(def, variant, self.step_expressions(values, guards).await?)
+            }
+            ExprNode::Arithmetic(op, left, right) => {
+                let left = self.expression(left, guards).await?;
+                let right = self.expression(right, guards).await?;
+                match (
+                    op,
+                    &self.session.with(|engine| engine.graph[left].clone()),
+                    &self.session.with(|engine| engine.graph[right].clone()),
+                ) {
+                    (Arithmetic::Subtract(_), ExprNode::Number(left), ExprNode::Number(right))
+                        if let Some(difference) = left.checked_sub(*right) =>
+                    {
+                        ExprNode::Number(difference)
+                    }
+                    (
+                        Arithmetic::WrappingSubtract(bits),
+                        ExprNode::Number(left),
+                        ExprNode::Number(right),
+                    ) => ExprNode::Number(
+                        left.wrapping_sub(*right) & (u128::MAX >> (u128::BITS as u64 - bits)),
+                    ),
+                    _ => ExprNode::Arithmetic(op, left, right),
+                }
+            }
             ExprNode::Partition {
                 sequence,
                 predicate,
@@ -4611,11 +4590,63 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
                 sequence: self.expression(sequence, guards).await?,
                 predicate: self.expression(predicate, guards).await?,
             },
-            ExprNode::Slice { text, start, end } => ExprNode::Slice {
-                text: self.expression(text, guards).await?,
-                start: self.expression(start, guards).await?,
-                end: self.expression(end, guards).await?,
-            },
+            other => self.step_expression_text(other, guards).await?,
+        };
+        Ok(self.session.with(|engine| engine.graph.intern_expr(node))?)
+    }
+
+    async fn step_expression(
+        &self,
+        expression: ExprId<'g>,
+        guards: GuardContextId<'g>,
+    ) -> Step<ExprId<'g>> {
+        let node = match self.session.with(|engine| engine.graph[expression].clone()) {
+            ExprNode::Select(condition, yes, no) => {
+                return self.step_expression_select(condition, yes, no, guards).await;
+            }
+            ExprNode::Function(instance) => ExprNode::Function(
+                self.session
+                    .with(|engine| engine.captures.resolve_instance(instance))?,
+            ),
+            ExprNode::Typed(ty, value) => {
+                let value = self.expression(value, guards).await?;
+                return Ok(self.session.with(|engine| engine.graph.typed(ty, value))?);
+            }
+            ExprNode::Alternatives(root) => {
+                let Some(root) = root else {
+                    return Ok(self
+                        .session
+                        .with(|engine| engine.graph.intern_expr(ExprNode::Unknown))?);
+                };
+                let query = self.session.with(|engine| {
+                    let values = engine.graph[root].values.clone();
+                    Ok::<_, CapacityError>(Query::Reduced(ArgumentContextId::from(values), guards))
+                })?;
+                let Answer::Reduced(result) = self.session.query(query).await?.value else {
+                    unreachable!("ordered reduction query result");
+                };
+                return Ok(match result {
+                    Some(value) => value,
+                    None => self
+                        .session
+                        .with(|engine| engine.graph.intern_expr(ExprNode::Unknown))?,
+                });
+            }
+            ExprNode::Global(instance) => {
+                let empty = crate::sequence::Sequence::EMPTY;
+                return self.returned(instance, &empty, None, guards).await;
+            }
+            ExprNode::Call(target, arguments, origin) => {
+                return self
+                    .step_expression_call(target, arguments, origin, guards)
+                    .await;
+            }
+            ExprNode::Field(base, index) => {
+                let base = self.expression(base, guards).await?;
+                return Ok(self
+                    .session
+                    .with(|engine| engine.graph.field(base, index))?);
+            }
             ExprNode::Test(condition) => {
                 let condition = self.condition(condition, guards).await?;
                 let value = self.session.with(|engine| {
@@ -4633,8 +4664,30 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
             | ExprNode::Range(_)
             | ExprNode::Number(_)
             | ExprNode::Text(_) => return Ok(expression),
+            other => return self.step_expression_compound(other, guards).await,
         };
         Ok(self.session.with(|engine| engine.graph.intern_expr(node))?)
+    }
+
+    async fn step_materialized_query(
+        &self,
+        target: &TargetNode<'g>,
+        arguments: ArgumentContextId<'g>,
+        guards: GuardContextId<'g>,
+        basis: &CheckBasis<GuardContextId<'g>>,
+        span: Span,
+    ) -> Step<Sequence<'g, CallNode<'g>>> {
+        let call = CallNode {
+            basis: match basis {
+                CheckBasis::Expression => CheckBasis::Expression,
+                CheckBasis::ControlFlow(basis) => CheckBasis::ControlFlow(basis.0),
+            },
+            target: target.clone(),
+            arguments: arguments.0,
+            guards: guards.0,
+            span,
+        };
+        self.step_materialized(&call).await
     }
 
     async fn step_condition(
@@ -4651,117 +4704,13 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
                         .graph
                         .intern_condition(ConditionNode::Compare(order, left, right))
                 })?;
-                for element in [left, right] {
-                    let ExprNode::Element(base, index) =
-                        self.session.with(|engine| engine.graph[element].clone())
-                    else {
-                        continue;
-                    };
-                    let ExprNode::Arithmetic(Arithmetic::Subtract(_), partition, amount) =
-                        self.session.with(|engine| engine.graph[index].clone())
-                    else {
-                        continue;
-                    };
-                    let ExprNode::Partition {
-                        sequence,
-                        predicate,
-                    } = self.session.with(|engine| engine.graph[partition].clone())
-                    else {
-                        continue;
-                    };
-                    let ExprNode::Closure(def, captures) =
-                        self.session.with(|engine| engine.graph[predicate].clone())
-                    else {
-                        continue;
-                    };
-                    if base != sequence {
-                        continue;
-                    }
-                    let ExprNode::Number(1) =
-                        &self.session.with(|engine| engine.graph[amount].clone())
-                    else {
-                        continue;
-                    };
-                    let one = self
-                        .session
-                        .with(|engine| engine.graph.intern_expr(ExprNode::Number(1)))?;
-                    let nonempty = self.session.with(|engine| {
-                        engine.graph.intern_condition(ConditionNode::Compare(
-                            Order::LessEqual,
-                            one,
-                            partition,
-                        ))
-                    })?;
-                    if self.session.with(|engine| engine.truth(nonempty, guards))? != Truth::Proven
-                    {
-                        continue;
-                    }
-                    let environment = self
-                        .session
-                        .with(|engine| engine.graph.intern_expr(ExprNode::Aggregate(captures)))?;
-                    let call = self.session.with(|engine| {
-                        let instance = engine.graph.intern_value(InstanceNode {
-                            def,
-                            args: crate::values::GenericsId::EMPTY,
-                            dispatch: Dispatch::Item,
-                        })?;
-                        let arguments = crate::sequence::Sequences::from_iter(
-                            engine.graph.as_mut(),
-                            [environment, element],
-                        )?;
-                        engine.graph.intern_expr(ExprNode::Call(
-                            TargetNode::Direct(instance),
-                            arguments,
-                            None,
-                        ))
-                    })?;
-                    let call = self.expression(call, guards).await?;
-                    if let ExprNode::Test(required) =
-                        &self.session.with(|engine| engine.graph[call].clone())
-                        && *required == condition
-                        && let Some(()) = self.session.with(|engine| {
-                            engine
-                                .graph
-                                .known(crate::contracts::graph::NodeId::Condition(*required))
-                        })
-                    {
-                        let zero = self
-                            .session
-                            .with(|engine| engine.graph.intern_expr(ExprNode::Number(0)))?;
-                        return Ok(self.session.with(|engine| {
-                            engine.graph.intern_condition(ConditionNode::Compare(
-                                Order::Equal,
-                                zero,
-                                zero,
-                            ))
-                        })?);
-                    }
+                if let Some(proven) = self
+                    .prove_partition_comparison(condition, left, right, guards)
+                    .await?
+                {
+                    return Ok(proven);
                 }
-                match (
-                    &self.session.with(|engine| engine.graph[left].clone()),
-                    &self.session.with(|engine| engine.graph[right].clone()),
-                    order,
-                ) {
-                    (
-                        ExprNode::Test(condition),
-                        ExprNode::Number(value),
-                        Order::Equal | Order::NotEqual,
-                    )
-                    | (
-                        ExprNode::Number(value),
-                        ExprNode::Test(condition),
-                        Order::Equal | Order::NotEqual,
-                    ) => match (order, value) {
-                        (Order::Equal, 1) | (Order::NotEqual, 0) => return Ok(*condition),
-                        (Order::Equal, 0) | (Order::NotEqual, 1) => {
-                            return Ok(self
-                                .session
-                                .with(|engine| engine.graph.negate(*condition))?);
-                        }
-                        _ => ConditionNode::Compare(order, left, right),
-                    },
-                    _ => ConditionNode::Compare(order, left, right),
-                }
+                return self.simplify_test_comparison(order, left, right);
             }
             ConditionNode::Boundary(text, index) => ConditionNode::Boundary(
                 self.expression(text, guards).await?,
@@ -4778,51 +4727,186 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
                 ConditionNode::NotVariant(self.expression(value, guards).await?, variant)
             }
             ConditionNode::Returned(target, arguments) => {
-                let Some(alternatives) = self
-                    .return_paths(target.clone(), &arguments.clone().into(), guards)
-                    .await?
-                else {
-                    return Ok(self.session.with(|engine| {
-                        engine
-                            .graph
-                            .intern_condition(ConditionNode::Returned(target, arguments))
-                    })?);
-                };
-                let zero = self
-                    .session
-                    .with(|engine| engine.graph.intern_expr(ExprNode::Number(0)))?;
-                let one = self
-                    .session
-                    .with(|engine| engine.graph.intern_expr(ExprNode::Number(1)))?;
-                let mut result = zero;
-                for conditions in alternatives {
-                    let mut path = one;
-                    let mut conditions = self.session.with(|engine| engine.graph.scan(conditions));
-                    while let Some(condition) = conditions.next() {
-                        path = self.session.with(|engine| {
-                            engine
-                                .graph
-                                .intern_expr(ExprNode::Select(condition, path, zero))
-                        })?;
-                    }
-                    let condition = self
-                        .session
-                        .with(|engine| engine.graph.from_expr(path, 1))?;
-                    result = self.session.with(|engine| {
-                        engine
-                            .graph
-                            .intern_expr(ExprNode::Select(condition, one, result))
-                    })?;
-                }
-                return Ok(self
-                    .session
-                    .with(|engine| engine.graph.from_expr(result, 1))?);
+                return self
+                    .step_condition_returned(target, arguments, guards)
+                    .await;
             }
             ConditionNode::Unknown => ConditionNode::Unknown,
         };
         Ok(self
             .session
             .with(|engine| engine.graph.intern_condition(node))?)
+    }
+
+    async fn prove_partition_comparison(
+        &self,
+        condition: ConditionId<'g>,
+        left: ExprId<'g>,
+        right: ExprId<'g>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Option<ConditionId<'g>>> {
+        for element in [left, right] {
+            let ExprNode::Element(base, index) =
+                self.session.with(|engine| engine.graph[element].clone())
+            else {
+                continue;
+            };
+            let ExprNode::Arithmetic(Arithmetic::Subtract(_), partition, amount) =
+                self.session.with(|engine| engine.graph[index].clone())
+            else {
+                continue;
+            };
+            let ExprNode::Partition {
+                sequence,
+                predicate,
+            } = self.session.with(|engine| engine.graph[partition].clone())
+            else {
+                continue;
+            };
+            let ExprNode::Closure(def, captures) =
+                self.session.with(|engine| engine.graph[predicate].clone())
+            else {
+                continue;
+            };
+            if base != sequence {
+                continue;
+            }
+            let ExprNode::Number(1) = &self.session.with(|engine| engine.graph[amount].clone())
+            else {
+                continue;
+            };
+            let one = self
+                .session
+                .with(|engine| engine.graph.intern_expr(ExprNode::Number(1)))?;
+            let nonempty = self.session.with(|engine| {
+                engine.graph.intern_condition(ConditionNode::Compare(
+                    Order::LessEqual,
+                    one,
+                    partition,
+                ))
+            })?;
+            if self.session.with(|engine| engine.truth(nonempty, guards))? != Truth::Proven {
+                continue;
+            }
+            let environment = self
+                .session
+                .with(|engine| engine.graph.intern_expr(ExprNode::Aggregate(captures)))?;
+            let call = self.session.with(|engine| {
+                let instance = engine.graph.intern_value(InstanceNode {
+                    def,
+                    args: crate::values::GenericsId::EMPTY,
+                    dispatch: Dispatch::Item,
+                })?;
+                let arguments = crate::sequence::Sequences::from_iter(
+                    engine.graph.as_mut(),
+                    [environment, element],
+                )?;
+                engine.graph.intern_expr(ExprNode::Call(
+                    TargetNode::Direct(instance),
+                    arguments,
+                    None,
+                ))
+            })?;
+            let call = self.expression(call, guards).await?;
+            if let ExprNode::Test(required) =
+                &self.session.with(|engine| engine.graph[call].clone())
+                && *required == condition
+                && let Some(()) = self.session.with(|engine| {
+                    engine
+                        .graph
+                        .known(crate::contracts::graph::NodeId::Condition(*required))
+                })
+            {
+                let zero = self
+                    .session
+                    .with(|engine| engine.graph.intern_expr(ExprNode::Number(0)))?;
+                return Ok(Some(self.session.with(|engine| {
+                    engine
+                        .graph
+                        .intern_condition(ConditionNode::Compare(Order::Equal, zero, zero))
+                })?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn simplify_test_comparison(
+        &self,
+        order: Order,
+        left: ExprId<'g>,
+        right: ExprId<'g>,
+    ) -> Step<ConditionId<'g>> {
+        let node = match (
+            &self.session.with(|engine| engine.graph[left].clone()),
+            &self.session.with(|engine| engine.graph[right].clone()),
+            order,
+        ) {
+            (ExprNode::Test(condition), ExprNode::Number(value), Order::Equal | Order::NotEqual)
+            | (
+                ExprNode::Number(value),
+                ExprNode::Test(condition),
+                Order::Equal | Order::NotEqual,
+            ) => match (order, value) {
+                (Order::Equal, 1) | (Order::NotEqual, 0) => return Ok(*condition),
+                (Order::Equal, 0) | (Order::NotEqual, 1) => {
+                    return Ok(self
+                        .session
+                        .with(|engine| engine.graph.negate(*condition))?);
+                }
+                _ => ConditionNode::Compare(order, left, right),
+            },
+            _ => ConditionNode::Compare(order, left, right),
+        };
+        Ok(self
+            .session
+            .with(|engine| engine.graph.intern_condition(node))?)
+    }
+
+    async fn step_condition_returned(
+        &self,
+        target: TargetNode<'g>,
+        arguments: Sequence<'g, ExprId<'g>>,
+        guards: GuardContextId<'g>,
+    ) -> Step<ConditionId<'g>> {
+        let Some(alternatives) = self
+            .return_paths(target.clone(), &arguments, guards)
+            .await?
+        else {
+            return Ok(self.session.with(|engine| {
+                engine
+                    .graph
+                    .intern_condition(ConditionNode::Returned(target, arguments))
+            })?);
+        };
+        let zero = self
+            .session
+            .with(|engine| engine.graph.intern_expr(ExprNode::Number(0)))?;
+        let one = self
+            .session
+            .with(|engine| engine.graph.intern_expr(ExprNode::Number(1)))?;
+        let mut result = zero;
+        for conditions in alternatives {
+            let mut path = one;
+            let mut conditions = self.session.with(|engine| engine.graph.scan(conditions));
+            while let Some(condition) = conditions.next() {
+                path = self.session.with(|engine| {
+                    engine
+                        .graph
+                        .intern_expr(ExprNode::Select(condition, path, zero))
+                })?;
+            }
+            let condition = self
+                .session
+                .with(|engine| engine.graph.from_expr(path, 1))?;
+            result = self.session.with(|engine| {
+                engine
+                    .graph
+                    .intern_expr(ExprNode::Select(condition, one, result))
+            })?;
+        }
+        Ok(self
+            .session
+            .with(|engine| engine.graph.from_expr(result, 1))?)
     }
 
     async fn return_paths(
@@ -5299,223 +5383,252 @@ impl<'a, 'tcx, 'g> Evaluation<'_, 'a, 'tcx, 'g> {
         guards: GuardContextId<'g>,
     ) -> Step<Option<Sequence<'g, (InstanceId<'g>, Sequence<'g, ExprId<'g>>)>>> {
         match target {
-            TargetNode::Indirect(value) => {
-                let value = self.expression(*value, guards).await?;
-                match self.session.with(|engine| engine.graph[value].clone()) {
-                    ExprNode::Function(instance) => {
-                        self.targets(TargetNode::Direct(instance), arguments, guards)
-                            .await
-                    }
-                    ExprNode::Closure(def, _) => {
-                        let callable = self.session.with(|engine| {
-                            let args = crate::values::GenericsId::EMPTY;
-                            engine.graph.intern_value(InstanceNode {
-                                def,
-                                args,
-                                dispatch: Dispatch::Item,
-                            })
-                        })?;
-                        let arguments = self.session.with(|engine| {
-                            let prefix = crate::sequence::Sequences::from_iter(
-                                engine.graph.as_mut(),
-                                [value],
-                            )?;
-                            engine.graph.append(prefix, *arguments)
-                        })?;
-                        Ok(Some(self.session.with(|engine| {
-                            engine.target_lists.from_iter([(callable, arguments)])
-                        })?))
-                    }
-                    ExprNode::Typed(_, value) => {
-                        self.targets(TargetNode::Indirect(value), arguments, guards)
-                            .await
-                    }
-                    ExprNode::Select(_, yes, no) => {
-                        let Some(targets) = self
-                            .targets(TargetNode::Indirect(yes), arguments, guards)
-                            .await?
-                        else {
-                            return Ok(None);
-                        };
-                        let Some(other) = self
-                            .targets(TargetNode::Indirect(no), arguments, guards)
-                            .await?
-                        else {
-                            return Ok(None);
-                        };
-                        Ok(Some(self.session.with(|engine| {
-                            engine.target_lists.append(targets, other)
-                        })?))
-                    }
-                    ExprNode::Alternatives(root) => match root {
-                        None => Ok(Some(crate::sequence::Sequence::EMPTY)),
-                        Some(root) => {
-                            let query = Query::ChoiceTargets(
-                                root,
-                                ChoiceTarget::Indirect,
-                                ArgumentContextId::from(*arguments),
-                                guards,
-                            );
-                            let Answer::Targets(result) = self.session.query(query).await?.value
-                            else {
-                                unreachable!("choice target query result");
-                            };
-                            Ok(result)
-                        }
-                    },
-                    _ => Ok(None),
-                }
-            }
+            TargetNode::Indirect(value) => self.step_indirect_targets(*value, arguments, guards).await,
             TargetNode::Direct(callable) => {
-                let instance = self.session.with(|engine| engine.graph[*callable]);
-                let callable_trait = match self
-                    .session
-                    .with(|engine| engine.tcx)
-                    .trait_of_assoc(instance.def)
-                {
-                    Some(owner)
-                        if Some(owner)
-                            == self
-                                .session
-                                .with(|engine| engine.tcx)
-                                .lang_items()
-                                .fn_trait()
-                            || Some(owner)
-                                == self
-                                    .session
-                                    .with(|engine| engine.tcx)
-                                    .lang_items()
-                                    .fn_mut_trait()
-                            || Some(owner)
-                                == self
-                                    .session
-                                    .with(|engine| engine.tcx)
-                                    .lang_items()
-                                    .fn_once_trait() =>
-                    {
-                        Some(())
-                    }
-                    _ => None,
-                };
-                let (first, second, len) = self.session.with(|engine| {
-                    (
-                        crate::sequence::Sequences::get(engine.graph.as_ref(), *arguments, 0)
-                            .copied(),
-                        crate::sequence::Sequences::get(engine.graph.as_ref(), *arguments, 1)
-                            .copied(),
-                        crate::sequence::Sequences::len(engine.graph.as_ref(), *arguments),
-                    )
-                });
-                if let Some(()) = callable_trait {
-                    let (Some(function), Some(values), 2) = (first, second, len) else {
-                        return Ok(None);
-                    };
-                    let ExprNode::Aggregate(values) =
-                        self.session.with(|engine| engine.graph[values])
-                    else {
-                        return Ok(None);
-                    };
-                    return self
-                        .targets(TargetNode::Indirect(function), &values, guards)
-                        .await;
-                }
-                if self
-                    .session
-                    .with(|engine| engine.tcx)
-                    .def_kind(instance.def)
-                    == rustc_hir::def::DefKind::Closure
-                {
-                    let arguments = match (first, second, len) {
-                        (Some(environment), Some(values), 2) => {
-                            match self.session.with(|engine| engine.graph[values]) {
-                                ExprNode::Aggregate(values) => self.session.with(|engine| {
-                                    let prefix = crate::sequence::Sequences::from_iter(
-                                        engine.graph.as_mut(),
-                                        [environment],
-                                    )?;
-                                    engine.graph.append(prefix, values)
-                                })?,
-                                _ => *arguments,
-                            }
-                        }
-                        _ => *arguments,
-                    };
-                    return Ok(Some(self.session.with(|engine| {
-                        engine.target_lists.from_iter([(*callable, arguments)])
-                    })?));
-                }
-                let mut instance = instance;
-                if let Dispatch::Virtual = instance.dispatch {
-                    let Some(receiver) = first else {
-                        return Ok(None);
-                    };
-                    match self.session.with(|engine| engine.graph[receiver]) {
-                        ExprNode::Typed(ty, _) => {
-                            let changed = self.session.with(|engine| {
-                                engine.graph.specialize_receiver(&mut instance, ty)
-                            })?;
-                            if let None = changed {
-                                return Ok(None);
-                            }
-                        }
-                        ExprNode::Select(_, yes, no) => {
-                            let mut resolved = crate::sequence::Sequence::EMPTY;
-                            for receiver in [yes, no] {
-                                let arguments = self
-                                    .session
-                                    .with(|engine| {
-                                        crate::sequence::Sequences::replace(
-                                            engine.graph.as_mut(),
-                                            *arguments,
-                                            0,
-                                            receiver,
-                                        )
-                                    })?
-                                    .expect("receiver argument exists");
-                                let Some(targets) =
-                                    self.targets(*target, &arguments, guards).await?
-                                else {
-                                    return Ok(None);
-                                };
-                                resolved = self
-                                    .session
-                                    .with(|engine| engine.target_lists.append(resolved, targets))?;
-                            }
-                            return Ok(Some(resolved));
-                        }
-                        ExprNode::Alternatives(root) => {
-                            let Some(root) = root else {
-                                return Ok(Some(crate::sequence::Sequence::EMPTY));
-                            };
-                            let query = Query::ChoiceTargets(
-                                root,
-                                ChoiceTarget::Receiver(*callable),
-                                ArgumentContextId(*arguments),
-                                guards,
-                            );
-                            let Answer::Targets(result) = self.session.query(query).await?.value
-                            else {
-                                unreachable!("choice receiver query result");
-                            };
-                            return Ok(result);
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                let instance = self.session.with(|engine| {
-                    let id = engine.graph.intern_value(instance)?;
-                    engine.captures.resolve_instance(id)
-                })?;
-                Ok(
-                    match self.session.with(|engine| engine.graph[instance].dispatch) {
-                        Dispatch::Item => Some(self.session.with(|engine| {
-                            engine.target_lists.from_iter([(instance, *arguments)])
-                        })?),
-                        Dispatch::Virtual | Dispatch::Shim | Dispatch::Unresolved => None,
-                    },
-                )
+                self.step_direct_targets(*callable, arguments, guards).await
             }
         }
+    }
+
+    async fn step_indirect_targets(
+        &self,
+        value: ExprId<'g>,
+        arguments: &Sequence<'g, ExprId<'g>>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Option<Sequence<'g, (InstanceId<'g>, Sequence<'g, ExprId<'g>>)>>> {
+        let value = self.expression(value, guards).await?;
+        match self.session.with(|engine| engine.graph[value].clone()) {
+            ExprNode::Function(instance) => {
+                self.targets(TargetNode::Direct(instance), arguments, guards)
+                    .await
+            }
+            ExprNode::Closure(def, _) => {
+                let callable = self.session.with(|engine| {
+                    let args = crate::values::GenericsId::EMPTY;
+                    engine.graph.intern_value(InstanceNode {
+                        def,
+                        args,
+                        dispatch: Dispatch::Item,
+                    })
+                })?;
+                let arguments = self.session.with(|engine| {
+                    let prefix =
+                        crate::sequence::Sequences::from_iter(engine.graph.as_mut(), [value])?;
+                    engine.graph.append(prefix, *arguments)
+                })?;
+                Ok(Some(self.session.with(|engine| {
+                    engine.target_lists.from_iter([(callable, arguments)])
+                })?))
+            }
+            ExprNode::Typed(_, value) => {
+                self.targets(TargetNode::Indirect(value), arguments, guards)
+                    .await
+            }
+            ExprNode::Select(_, yes, no) => {
+                let Some(targets) = self
+                    .targets(TargetNode::Indirect(yes), arguments, guards)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(other) = self
+                    .targets(TargetNode::Indirect(no), arguments, guards)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(self.session.with(|engine| {
+                    engine.target_lists.append(targets, other)
+                })?))
+            }
+            ExprNode::Alternatives(root) => match root {
+                None => Ok(Some(crate::sequence::Sequence::EMPTY)),
+                Some(root) => {
+                    let query = Query::ChoiceTargets(
+                        root,
+                        ChoiceTarget::Indirect,
+                        ArgumentContextId::from(*arguments),
+                        guards,
+                    );
+                    let Answer::Targets(result) = self.session.query(query).await?.value else {
+                        unreachable!("choice target query result");
+                    };
+                    Ok(result)
+                }
+            },
+            _ => Ok(None),
+        }
+    }
+
+    async fn step_direct_targets(
+        &self,
+        callable: InstanceId<'g>,
+        arguments: &Sequence<'g, ExprId<'g>>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Option<Sequence<'g, (InstanceId<'g>, Sequence<'g, ExprId<'g>>)>>> {
+        let instance = self.session.with(|engine| engine.graph[callable]);
+        let callable_trait = match self
+            .session
+            .with(|engine| engine.tcx)
+            .trait_of_assoc(instance.def)
+        {
+            Some(owner)
+                if Some(owner)
+                    == self
+                        .session
+                        .with(|engine| engine.tcx)
+                        .lang_items()
+                        .fn_trait()
+                    || Some(owner)
+                        == self
+                            .session
+                            .with(|engine| engine.tcx)
+                            .lang_items()
+                            .fn_mut_trait()
+                    || Some(owner)
+                        == self
+                            .session
+                            .with(|engine| engine.tcx)
+                            .lang_items()
+                            .fn_once_trait() =>
+            {
+                Some(())
+            }
+            _ => None,
+        };
+        let (first, second, len) = self.session.with(|engine| {
+            (
+                crate::sequence::Sequences::get(engine.graph.as_ref(), *arguments, 0).copied(),
+                crate::sequence::Sequences::get(engine.graph.as_ref(), *arguments, 1).copied(),
+                crate::sequence::Sequences::len(engine.graph.as_ref(), *arguments),
+            )
+        });
+        if let Some(()) = callable_trait {
+            let (Some(function), Some(values), 2) = (first, second, len) else {
+                return Ok(None);
+            };
+            let ExprNode::Aggregate(values) = self.session.with(|engine| engine.graph[values])
+            else {
+                return Ok(None);
+            };
+            return self
+                .targets(TargetNode::Indirect(function), &values, guards)
+                .await;
+        }
+        if self
+            .session
+            .with(|engine| engine.tcx)
+            .def_kind(instance.def)
+            == rustc_hir::def::DefKind::Closure
+        {
+            let arguments = match (first, second, len) {
+                (Some(environment), Some(values), 2) => {
+                    match self.session.with(|engine| engine.graph[values]) {
+                        ExprNode::Aggregate(values) => self.session.with(|engine| {
+                            let prefix = crate::sequence::Sequences::from_iter(
+                                engine.graph.as_mut(),
+                                [environment],
+                            )?;
+                            engine.graph.append(prefix, values)
+                        })?,
+                        _ => *arguments,
+                    }
+                }
+                _ => *arguments,
+            };
+            return Ok(Some(self.session.with(|engine| {
+                engine.target_lists.from_iter([(callable, arguments)])
+            })?));
+        }
+        if let Dispatch::Virtual = instance.dispatch {
+            return self
+                .step_virtual_targets(callable, instance, first, arguments, guards)
+                .await;
+        }
+        self.resolve_item_targets(instance, arguments)
+    }
+
+    async fn step_virtual_targets(
+        &self,
+        callable: InstanceId<'g>,
+        mut instance: InstanceNode<'g>,
+        first: Option<ExprId<'g>>,
+        arguments: &Sequence<'g, ExprId<'g>>,
+        guards: GuardContextId<'g>,
+    ) -> Step<Option<Sequence<'g, (InstanceId<'g>, Sequence<'g, ExprId<'g>>)>>> {
+        let Some(receiver) = first else {
+            return Ok(None);
+        };
+        match self.session.with(|engine| engine.graph[receiver]) {
+            ExprNode::Typed(ty, _) => {
+                let changed = self
+                    .session
+                    .with(|engine| engine.graph.specialize_receiver(&mut instance, ty))?;
+                if let None = changed {
+                    return Ok(None);
+                }
+                self.resolve_item_targets(instance, arguments)
+            }
+            ExprNode::Select(_, yes, no) => {
+                let target = TargetNode::Direct(callable);
+                let mut resolved = crate::sequence::Sequence::EMPTY;
+                for receiver in [yes, no] {
+                    let arguments = self
+                        .session
+                        .with(|engine| {
+                            crate::sequence::Sequences::replace(
+                                engine.graph.as_mut(),
+                                *arguments,
+                                0,
+                                receiver,
+                            )
+                        })?
+                        .expect("receiver argument exists");
+                    let Some(targets) = self.targets(target, &arguments, guards).await? else {
+                        return Ok(None);
+                    };
+                    resolved = self
+                        .session
+                        .with(|engine| engine.target_lists.append(resolved, targets))?;
+                }
+                Ok(Some(resolved))
+            }
+            ExprNode::Alternatives(root) => {
+                let Some(root) = root else {
+                    return Ok(Some(crate::sequence::Sequence::EMPTY));
+                };
+                let query = Query::ChoiceTargets(
+                    root,
+                    ChoiceTarget::Receiver(callable),
+                    ArgumentContextId(*arguments),
+                    guards,
+                );
+                let Answer::Targets(result) = self.session.query(query).await?.value else {
+                    unreachable!("choice receiver query result");
+                };
+                Ok(result)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn resolve_item_targets(
+        &self,
+        instance: InstanceNode<'g>,
+        arguments: &Sequence<'g, ExprId<'g>>,
+    ) -> Step<Option<Sequence<'g, (InstanceId<'g>, Sequence<'g, ExprId<'g>>)>>> {
+        let instance = self.session.with(|engine| {
+            let id = engine.graph.intern_value(instance)?;
+            engine.captures.resolve_instance(id)
+        })?;
+        Ok(
+            match self.session.with(|engine| engine.graph[instance].dispatch) {
+                Dispatch::Item => Some(self.session.with(|engine| {
+                    engine.target_lists.from_iter([(instance, *arguments)])
+                })?),
+                Dispatch::Virtual | Dispatch::Shim | Dispatch::Unresolved => None,
+            },
+        )
     }
 
     async fn step_requirements(

@@ -28,7 +28,7 @@ pub struct Context<'tcx, 's, 'g> {
     pub(crate) escaped: crate::persistent::Sets<'s, rustc_span::Span>,
     condition_counts: Maps<'s, ConditionId<'g>, usize>,
     lost_counts: Maps<'s, Invalidated<'g>, usize>,
-    dependencies: DependencyStores<'s, 'g, Root<'tcx, 'g>>,
+    dependencies: DependencyStores<'s, 'g, Option<Root<'tcx, 'g>>>,
     pub(crate) protocols: crate::protocols::Stores<'tcx, 'g, 's>,
     pub(crate) names: crate::states::names::Names<'tcx, 's, 'g>,
     pub(crate) frozen: FxHashMap<ty::Ty<'tcx>, Option<()>>,
@@ -361,7 +361,6 @@ enum Root<'tcx, 'g> {
     Symbol(Place<'tcx>),
     Condition(ConditionId<'g>),
     Lost(Invalidated<'g>),
-    Transient,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -387,7 +386,7 @@ pub struct Facts<'tcx, 's, 'g> {
     places: Places<'tcx, 's>,
     condition_counts: Map<'s, ConditionId<'g>, usize>,
     lost_counts: Map<'s, Invalidated<'g>, usize>,
-    dependencies: Dependencies<'s, 'g, Root<'tcx, 'g>>,
+    dependencies: Dependencies<'s, 'g, Option<Root<'tcx, 'g>>>,
 }
 
 impl Default for Facts<'_, '_, '_> {
@@ -451,7 +450,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
     ) -> Result<(), CapacityError> {
         self.dependencies.insert(
             &mut context.dependencies,
-            Root::Symbol(place),
+            Some(Root::Symbol(place)),
             NodeId::Expr(value),
             graph,
         )?;
@@ -469,7 +468,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
         context: &mut Context<'tcx, 's, 'g>,
     ) -> Result<(), CapacityError> {
         self.dependencies
-            .remove(&mut context.dependencies, &Root::Symbol(*place), graph)?;
+            .remove(&mut context.dependencies, &Some(Root::Symbol(*place)), graph)?;
         context.paths.remove(&mut self.places, place)?;
         context.symbols.remove(&mut self.data.symbols, place)?;
         Ok(())
@@ -495,7 +494,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
         )?;
         next.dependencies.insert(
             &mut context.dependencies,
-            Root::Condition(condition),
+            Some(Root::Condition(condition)),
             NodeId::Condition(condition),
             graph,
         )?;
@@ -518,7 +517,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             .insert(&mut self.lost_counts, fact.clone(), 1)?;
         self.dependencies.insert(
             &mut context.dependencies,
-            Root::Lost(fact.clone()),
+            Some(Root::Lost(fact.clone())),
             NodeId::Condition(fact.condition),
             graph,
         )?;
@@ -535,7 +534,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             context
                 .symbols
                 .iter(self.data.symbols)
-                .map(|(place, _)| Root::Symbol(*place)),
+                .map(|(place, _)| Some(Root::Symbol(*place))),
             graph,
         )?;
         self.places = Places::default();
@@ -553,7 +552,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             context
                 .condition_counts
                 .iter(self.condition_counts)
-                .map(|(condition, _)| Root::Condition(*condition)),
+                .map(|(condition, _)| Some(Root::Condition(*condition))),
             graph,
         )?;
         self.data.conditions = Sequence::default();
@@ -572,7 +571,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             .overlapping(&self.places, place, Overlap::Prefixes);
         self.dependencies.remove_all(
             &mut context.dependencies,
-            keys.iter().map(|key| Root::Symbol(*key)),
+            keys.iter().map(|key| Some(Root::Symbol(*key))),
             graph,
         )?;
         for key in &keys {
@@ -599,7 +598,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
                 .root_sets
                 .iter(active.roots)
                 .filter_map(|(root, ())| match root {
-                    Root::Symbol(place) => Some(*place),
+                    Some(Root::Symbol(place)) => Some(*place),
                     _ => None,
                 })
                 .collect(),
@@ -626,8 +625,8 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             .dependencies
             .roots(&context.dependencies, graph, affected);
         let selected = roots.into_keys().filter_map(|root| match root {
-            Root::Condition(condition) => Some(condition),
-            Root::Symbol(_) | Root::Lost(_) | Root::Transient => None,
+            Some(Root::Condition(condition)) => Some(condition),
+            Some(Root::Symbol(_) | Root::Lost(_)) | None => None,
         });
         let conditions = context.sequences.select_conditions(
             &self.data.conditions,
@@ -659,7 +658,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
         let dependencies = self.dependencies;
         self.dependencies.insert(
             &mut context.dependencies,
-            Root::Transient,
+            None,
             NodeId::Expr(value),
             graph,
         )?;
@@ -745,7 +744,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
         let attached = match additional {
             Some(condition) => self.dependencies.insert(
                 &mut context.dependencies,
-                Root::Condition(condition),
+                Some(Root::Condition(condition)),
                 NodeId::Condition(condition),
                 graph,
             )?,
@@ -776,8 +775,8 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             removed_conditions
                 .into_iter()
                 .filter(|condition| Some(*condition) != additional)
-                .map(Root::Condition)
-                .chain(removed_lost.keys().map(|fact| Root::Lost(fact.clone()))),
+                .map(|c| Some(Root::Condition(c)))
+                .chain(removed_lost.keys().map(|fact| Some(Root::Lost(fact.clone())))),
             graph,
         )?;
         self.data.conditions = conditions;
@@ -803,6 +802,9 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
         let mut lost = FxHashMap::default();
         let mut symbols = Vec::new();
         for (root, node) in roots {
+            let Some(root) = root else {
+                continue;
+            };
             match (&scope, &root) {
                 (Scope::Live, Root::Lost(_))
                 | (Scope::Lost, Root::Symbol(_) | Root::Condition(_)) => continue,
@@ -828,7 +830,6 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
                     let condition = graph.invalidate_condition(fact.condition, change, affected)?;
                     lost.insert(fact.clone(), Some(Invalidated { condition, ..fact }));
                 }
-                Root::Transient => unreachable!("transient roots are detached before state edits"),
             }
         }
         let mut next_conditions = self.data.conditions.clone();
@@ -886,7 +887,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             if let Difference::Right(_) = difference {
                 self.dependencies.insert(
                     &mut context.dependencies,
-                    Root::Condition(*condition),
+                    Some(Root::Condition(*condition)),
                     NodeId::Condition(*condition),
                     graph,
                 )?;
@@ -898,7 +899,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             if let Difference::Right(_) = difference {
                 self.dependencies.insert(
                     &mut context.dependencies,
-                    Root::Lost(fact.clone()),
+                    Some(Root::Lost(fact.clone())),
                     NodeId::Condition(fact.condition),
                     graph,
                 )?;
@@ -907,7 +908,7 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
         for (place, value) in &symbols {
             self.dependencies.insert(
                 &mut context.dependencies,
-                Root::Symbol(*place),
+                Some(Root::Symbol(*place)),
                 NodeId::Expr(*value),
                 graph,
             )?;
@@ -918,13 +919,13 @@ impl<'tcx, 's, 'g> Facts<'tcx, 's, 'g> {
             condition_counts,
         ))
         .filter_map(|(condition, difference)| match difference {
-            Difference::Left(_) => Some(Root::Condition(*condition)),
+            Difference::Left(_) => Some(Some(Root::Condition(*condition))),
             Difference::Right(_) | Difference::Both(..) => None,
         });
         let retired_lost =
             Differences::from((&context.lost_counts, self.lost_counts, lost_counts)).filter_map(
                 |(fact, difference)| match difference {
-                    Difference::Left(_) => Some(Root::Lost(fact.clone())),
+                    Difference::Left(_) => Some(Some(Root::Lost(fact.clone()))),
                     Difference::Right(_) | Difference::Both(..) => None,
                 },
             );

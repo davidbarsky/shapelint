@@ -353,10 +353,11 @@ impl<'g, T: Clone + Eq + Hash> Sequences<'g, T> {
         Ok(id)
     }
     fn children(&self, id: NodeId) -> (NodeId, NodeId) {
-        match self.store.nodes[id.0 as usize].kind {
-            Kind::Branch(a, b) => (a, b),
-            Kind::Leaf(_) => unreachable!("a taller AVL subtree branches"),
-        }
+        let children = match self.store.nodes[id.0 as usize].kind {
+            Kind::Branch(a, b) => Some((a, b)),
+            Kind::Leaf(_) => None,
+        };
+        children.expect("a taller AVL subtree branches")
     }
     fn balance(&mut self, left: NodeId, right: NodeId) -> Result<NodeId, CapacityError> {
         let a = self.store.nodes[left.0 as usize].height;

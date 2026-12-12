@@ -852,463 +852,587 @@ impl<'g> Evaluator<'_, '_, 'g> {
         defs: &[LocalDefId],
         gaps: AnalysisGaps,
     ) -> Result<Vec<(ReportSite, states::Finding)>, CapacityError> {
-        let tcx = context.tcx;
-        let sources = context.sources;
-        let summaries = context.summaries;
         let mut findings = Vec::new();
         let mut seen = FxHashSet::default();
         for &local in defs {
-            let def = local.to_def_id();
-            let summary = self.graph[summaries[&def]];
             let mut checks_reported = FxHashSet::default();
-            let mut checks = self.graph.scan(summary.checks);
-            while let Some(check) = checks.next() {
-                let guards = self.resolve_guards(&check.guards)?;
-                if let Some(established) =
-                    self.established(check.condition, &guards, &check.basis)?
-                    && checks_reported.insert(check.span)
+            self.collect_local_check_findings(context, local, &mut checks_reported, &mut findings)?;
+            self.collect_callee_check_findings(
+                context,
+                local,
+                &mut checks_reported,
+                &mut findings,
+            )?;
+            self.collect_requirement_findings(context, local, gaps, &mut seen, &mut findings)?;
+        }
+        Ok(findings)
+    }
+
+    fn collect_local_check_findings(
+        &mut self,
+        context: &ReportContext<'_, '_, 'g>,
+        local: LocalDefId,
+        checks_reported: &mut FxHashSet<Span>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<(), CapacityError> {
+        let def = local.to_def_id();
+        let summary = self.graph[context.summaries[&def]];
+        let mut checks = self.graph.scan(summary.checks);
+        while let Some(check) = checks.next() {
+            let guards = self.resolve_guards(&check.guards)?;
+            if let Some(established) = self.established(check.condition, &guards, &check.basis)?
+                && checks_reported.insert(check.span)
+            {
+                let evidence =
+                    established.render(context.tcx, def, self.graph, &context.restorer, None)?;
+                findings.push((
+                    ReportSite::Local(local),
+                    states::Finding {
+                        span: check.span,
+                        evidence,
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_callee_check_findings(
+        &mut self,
+        context: &ReportContext<'_, '_, 'g>,
+        local: LocalDefId,
+        checks_reported: &mut FxHashSet<Span>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<(), CapacityError> {
+        let def = local.to_def_id();
+        for call in context.call_index.calls(def) {
+            let TargetNode::Direct(instance) = call.target else {
+                continue;
+            };
+            let instance = self.graph[instance];
+            if instance.dispatch != crate::values::Dispatch::Item {
+                continue;
+            }
+            let callee_def = instance.def;
+            let Some(&callee_id) = context.summaries.get(&callee_def) else {
+                continue;
+            };
+            self.collect_call_checks(
+                context,
+                local,
+                &call,
+                callee_def,
+                callee_id,
+                &instance.args,
+                checks_reported,
+                findings,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_call_checks(
+        &mut self,
+        context: &ReportContext<'_, '_, 'g>,
+        local: LocalDefId,
+        call: &summaries::CallNode<'g>,
+        callee_def: DefId,
+        callee_id: summaries::SummaryId<'g>,
+        generics: &crate::values::GenericsId<'g>,
+        checks_reported: &mut FxHashSet<Span>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<(), CapacityError> {
+        let def = local.to_def_id();
+        let callee = self.graph[callee_id];
+        let invocation = Invocation {
+            relocation: Relocation::Into(None),
+            generics: generics.clone(),
+        };
+        let guards = self.resolve_guards(&call.guards)?;
+        let mut checks = self.graph.scan(callee.checks);
+        while let Some(check) = checks.next() {
+            let local_guards = self.resolve_guards(&check.guards)?;
+            if let Some(_) = self.established(check.condition, &local_guards, &check.basis)? {
+                continue;
+            }
+            let path = self.substitute_and_resolve_guards(
+                check.guards,
+                &call.arguments,
+                &invocation,
+                &guards,
+            )?;
+            if self.graph.conjunction(&path, &guards)? != Truth::Proven {
+                continue;
+            }
+            let condition =
+                self.graph
+                    .substitute_condition(check.condition, &call.arguments, &invocation)?;
+            let basis = match &check.basis {
+                CheckBasis::Expression => CheckBasis::Expression,
+                CheckBasis::ControlFlow(basis) => CheckBasis::ControlFlow(
+                    self.graph
+                        .substitute_guards(basis, &call.arguments, &invocation)?,
+                ),
+            };
+            let basis = self.graph.combine_bases(&call.basis, &basis)?;
+            if let Some(established) = self.established(condition, &guards, &basis)?
+                && checks_reported.insert(call.span)
+            {
+                let origin = Consumer {
+                    def: callee_def,
+                    span: check.span,
+                    operation: Operation::Condition,
+                }
+                .source(context.tcx, context.sources);
+                let evidence = established.render(
+                    context.tcx,
+                    def,
+                    self.graph,
+                    &context.restorer,
+                    Some(origin),
+                )?;
+                findings.push((
+                    ReportSite::Local(local),
+                    states::Finding {
+                        span: call.span,
+                        evidence,
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn substitute_and_resolve_guards(
+        &mut self,
+        guards: crate::sequence::Sequence<'g, ConditionId<'g>>,
+        arguments: &crate::sequence::Sequence<'g, ExprId<'g>>,
+        invocation: &Invocation<'g>,
+        context_guards: &crate::sequence::Sequence<'g, ConditionId<'g>>,
+    ) -> Result<crate::sequence::Sequence<'g, ConditionId<'g>>, CapacityError> {
+        let mut path = crate::sequence::Sequence::EMPTY;
+        let mut input = self.graph.scan(guards);
+        while let Some(guard) = input.next() {
+            let guard = self
+                .graph
+                .substitute_condition(guard, arguments, invocation)?;
+            let guard = self.resolve_condition(guard, context_guards)?;
+            path = self.graph.push(path, guard)?;
+        }
+        Ok(path)
+    }
+
+    fn collect_requirement_findings(
+        &mut self,
+        context: &mut ReportContext<'_, '_, 'g>,
+        local: LocalDefId,
+        gaps: AnalysisGaps,
+        seen: &mut FxHashSet<ReportSite>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<(), CapacityError> {
+        let tcx = context.tcx;
+        let def = local.to_def_id();
+        let exported = tcx.effective_visibilities(()).is_exported(local);
+        let mut reported = FxIndexMap::default();
+        let mut coverage = FxIndexMap::default();
+        let demand = match (exported, gaps) {
+            (true, AnalysisGaps::Show) => evaluator::ReportDemand::ExportedContract,
+            _ => evaluator::ReportDemand::LocalFindings,
+        };
+        let requirements_start = findings.len();
+        let requirements = self.resolve_requirements(def, demand)?;
+        for (span, mut group) in requirements {
+            while let Some(report) = self.next_requirement(&mut group)? {
+                let Some(resolved) = (match report {
+                    evaluator::RequirementReport::Pending(id) => {
+                        self.report_requirement(&mut group, id, span)?
+                    }
+                    evaluator::RequirementReport::Resolved(requirement) => Some(requirement),
+                }) else {
+                    continue;
+                };
+                self.classify_resolved_requirement(
+                    context,
+                    local,
+                    demand,
+                    resolved,
+                    seen,
+                    &mut reported,
+                    &mut coverage,
+                    findings,
+                )?;
+            }
+        }
+        // Report concrete findings in the same order in both modes. Coverage only fills
+        // obligations that still lack a finding after all callees have contributed.
+        coverage.retain(|key, candidate| {
+            candidate.position = findings.len();
+            !reported.contains_key(key)
+        });
+        let positions = requirements_start..findings.len();
+        let mut direct = positions
+            .zip(findings.split_off(requirements_start))
+            .peekable();
+        let candidates = reported.into_iter().chain(coverage);
+        for (
+            (span, _),
+            RequirementCandidate {
+                position,
+                owner,
+                evidence,
+                ..
+            },
+        ) in candidates
+        {
+            while let Some((_, finding)) = direct.next_if(|(index, _)| *index < position) {
+                findings.push(finding);
+            }
+            findings.push((
+                ReportSite::Local(owner),
+                states::Finding {
+                    span,
+                    evidence: self.render_requirement(evidence, tcx, context)?,
+                },
+            ));
+        }
+        findings.extend(direct.map(|(_, finding)| finding));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_resolved_requirement(
+        &mut self,
+        context: &mut ReportContext<'_, '_, 'g>,
+        local: LocalDefId,
+        demand: evaluator::ReportDemand,
+        report: evaluator::ResolvedRequirement<'g>,
+        seen: &mut FxHashSet<ReportSite>,
+        reported: &mut FxIndexMap<(Span, ConditionId<'g>), RequirementCandidate<'g>>,
+        coverage: &mut FxIndexMap<(Span, ConditionId<'g>), RequirementCandidate<'g>>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<(), CapacityError> {
+        let tcx = context.tcx;
+        let def = local.to_def_id();
+        let evaluator::ResolvedRequirement {
+            requirement,
+            condition,
+            outcome,
+        } = report;
+        let consumer = self.graph[requirement.consumer].export(self.graph);
+        let guards = requirement.guards;
+        if let Some(()) = self.construction_guarantee(tcx, def, condition, context)? {
+            return Ok(());
+        }
+        if let Truth::Unknown(_) = outcome
+            && let Some(fact) = self.find_stale_fact(requirement.invalidated, condition, guards)?
+        {
+            let mutation = Consumer {
+                def: fact.def,
+                span: fact.span,
+                operation: Operation::Condition,
+            };
+            publish_requirement_finding(
+                tcx,
+                reported,
+                local,
+                &consumer,
+                requirement.span,
+                condition,
+                RequirementEvidence::Invalidated {
+                    def,
+                    condition,
+                    mutation,
+                },
+                findings.len(),
+            );
+            return Ok(());
+        }
+        let displayed = if let Some(()) = self.graph.known(NodeId::Condition(condition)) {
+            condition
+        } else {
+            requirement.condition
+        };
+        if let Some(operation) = (diagnostics::Condition {
+            restorer: &context.restorer,
+            tcx,
+            def,
+            graph: self.graph,
+            condition: displayed,
+        })
+        .unsupported(&consumer)
+        {
+            if let evaluator::ReportDemand::ExportedContract = demand {
+                publish_requirement_finding(
+                    tcx,
+                    coverage,
+                    local,
+                    &consumer,
+                    requirement.span,
+                    condition,
+                    RequirementEvidence::AnalysisIncomplete {
+                        operation: operation.into(),
+                        consumer: consumer.clone(),
+                    },
+                    findings.len(),
+                );
+            }
+            return Ok(());
+        }
+        if let Truth::Proven = outcome {
+            return Ok(());
+        }
+        if let Truth::Refuted = outcome
+            && self
+                .graph
+                .conjunction(&guards, &crate::sequence::Sequence::EMPTY)?
+                == Truth::Proven
+        {
+            publish_requirement_finding(
+                tcx,
+                reported,
+                local,
+                &consumer,
+                requirement.span,
+                condition,
+                RequirementEvidence::Invalid {
+                    def,
+                    condition: displayed,
+                    consumer: consumer.clone(),
+                    origin: if def != consumer.def || requirement.span != consumer.span {
+                        Some(consumer.clone())
+                    } else {
+                        None
+                    },
+                },
+                findings.len(),
+            );
+            return Ok(());
+        }
+        if let Some(()) = self.check_parameter_field_representation(
+            context, def, condition, guards, &consumer, seen, findings,
+        )? {
+            return Ok(());
+        }
+        if let evaluator::ReportDemand::ExportedContract = demand {
+            publish_requirement_finding(
+                tcx,
+                coverage,
+                local,
+                &consumer,
+                requirement.span,
+                condition,
+                RequirementEvidence::Unproven {
+                    def,
+                    condition: displayed,
+                    consumer: consumer.clone(),
+                    outcome,
+                    origin: if def != consumer.def || requirement.span != consumer.span {
+                        Some(consumer.clone())
+                    } else {
+                        None
+                    },
+                },
+                findings.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn find_stale_fact(
+        &mut self,
+        invalidated: crate::sequence::Sequence<
+            'g,
+            crate::contracts::InvalidatedFact<ConditionId<'g>>,
+        >,
+        condition: ConditionId<'g>,
+        guards: crate::sequence::Sequence<'g, ConditionId<'g>>,
+    ) -> Result<Option<crate::contracts::InvalidatedFact<ConditionId<'g>>>, CapacityError> {
+        let mut facts = self.graph.scan(invalidated);
+        while let Some(fact) = facts.next() {
+            let fact_condition = self.resolve_condition(fact.condition, &guards)?;
+            let restored = self.graph.push(guards, fact_condition)?;
+            if self.graph.truth(condition, &restored)? == Truth::Proven {
+                return Ok(Some(fact));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_parameter_field_representation(
+        &mut self,
+        context: &ReportContext<'_, '_, 'g>,
+        def: DefId,
+        condition: ConditionId<'g>,
+        guards: crate::sequence::Sequence<'g, ConditionId<'g>>,
+        consumer: &Consumer,
+        seen: &mut FxHashSet<ReportSite>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<Option<()>, CapacityError> {
+        let tcx = context.tcx;
+        let ConditionNode::Compare(order @ (Order::LessEqual | Order::Less), left, right) =
+            self.graph[condition].clone()
+        else {
+            return Ok(None);
+        };
+        let (ExprNode::Field(..), ExprNode::Field(..)) = (&self.graph[left], &self.graph[right])
+        else {
+            return Ok(None);
+        };
+        let Some(first) = parameter_field(tcx, def, self.graph, left) else {
+            return Ok(None);
+        };
+        let Some(second) = parameter_field(tcx, def, self.graph, right) else {
+            return Ok(None);
+        };
+        if first.owner != second.owner
+            || first.argument != second.argument
+            || first.index == second.index
+        {
+            return Ok(None);
+        }
+        if let None = self.graph.items(guards).next() {
+            self.collect_constructor_return_findings(
+                context, def, condition, &first, &second, seen, findings,
+            )?;
+        }
+        let adt = tcx.adt_def(first.owner);
+        let fields = &adt.non_enum_variant().fields;
+        if !(fields[FieldIdx::from_usize(first.index)].vis.is_public()
+            && fields[FieldIdx::from_usize(second.index)].vis.is_public())
+        {
+            return Ok(None);
+        }
+        let witness = format!(
+            "{} {{ {}: 1, {}: 0, .. }}",
+            diagnostics::item(tcx, first.owner),
+            fields[FieldIdx::from_usize(first.index)].name,
+            fields[FieldIdx::from_usize(second.index)].name
+        );
+        let site = ReportSite::Representation {
+            owner: first.owner.expect_local(),
+            first: first.index,
+            second: second.index,
+            order,
+        };
+        if seen.insert(site) {
+            let location = tcx
+                .sess
+                .source_map()
+                .lookup_char_pos(consumer.span.source_callsite().lo());
+            findings.push((
+                site,
+                states::Finding {
+                    span: tcx.def_span(first.owner),
+                    evidence: CompilerEvidence::UnencodedPrecondition {
+                        owner: diagnostics::item(tcx, first.owner),
+                        requirement: format!(
+                            "{} {order} {}",
+                            fields[FieldIdx::from_usize(first.index)].name,
+                            fields[FieldIdx::from_usize(second.index)].name
+                        ),
+                        witness,
+                        consumer: format!(
+                            "`{}` at {}:{}:{}",
+                            diagnostics::item(tcx, consumer.def),
+                            location.file.name.prefer_local_unconditionally(),
+                            location.line,
+                            location.col.0 as u128 + 1
+                        ),
+                    },
+                },
+            ));
+        }
+        Ok(Some(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_constructor_return_findings(
+        &mut self,
+        context: &ReportContext<'_, '_, 'g>,
+        def: DefId,
+        condition: ConditionId<'g>,
+        first: &ParameterField,
+        second: &ParameterField,
+        seen: &mut FxHashSet<ReportSite>,
+        findings: &mut Vec<(ReportSite, states::Finding)>,
+    ) -> Result<(), CapacityError> {
+        let tcx = context.tcx;
+        let constructors = context
+            .owners
+            .get(&first.owner)
+            .into_iter()
+            .flat_map(|facts| &facts.constructors);
+        for &(constructor, id) in constructors {
+            let summary = self.graph[id];
+            let Some(constructor_local) = constructor.as_local() else {
+                continue;
+            };
+            let mut returns = self.graph.scan(summary.returns);
+            while let Some(returned) = returns.next() {
+                let unknown = self.graph.intern_expr(ExprNode::Unknown)?;
+                let arguments = crate::sequence::Sequences::from_iter(
+                    self.graph.as_mut(),
+                    (0..=first.argument).map(|index| {
+                        if index == first.argument {
+                            returned.value
+                        } else {
+                            unknown
+                        }
+                    }),
+                )?;
+                let empty = crate::sequence::Sequence::EMPTY;
+                let guards = self.resolve_guards(&returned.guards)?;
+                let invocation = Invocation::LOCAL;
+                let instantiated =
+                    self.graph
+                        .substitute_condition(condition, &arguments, &invocation)?;
+                let instantiated = self.resolve_condition(instantiated, &guards)?;
+                let site = ReportSite::Construction {
+                    constructor: constructor_local,
+                    owner: first.owner,
+                    first: first.index,
+                    second: second.index,
+                };
+                if self.graph.truth(instantiated, &guards)? == Truth::Refuted
+                    && self.graph.conjunction(&guards, &empty)? == Truth::Proven
+                    && seen.insert(site)
                 {
-                    let evidence =
-                        established.render(tcx, def, self.graph, &context.restorer, None)?;
                     findings.push((
-                        ReportSite::Local(local),
+                        site,
                         states::Finding {
-                            span: check.span,
-                            evidence,
+                            span: tcx.def_span(constructor),
+                            evidence: CompilerEvidence::InconsistentConstruction {
+                                assumption: format!(
+                                    "returned fields violate {}",
+                                    diagnostics::Condition {
+                                        restorer: &context.restorer,
+                                        tcx,
+                                        def,
+                                        graph: self.graph,
+                                        condition: instantiated
+                                    }
+                                    .text()?
+                                ),
+                                consumer: format!(
+                                    "{} requires {}",
+                                    diagnostics::item(tcx, def),
+                                    diagnostics::Condition {
+                                        restorer: &context.restorer,
+                                        tcx,
+                                        def,
+                                        graph: self.graph,
+                                        condition
+                                    }
+                                    .text()?
+                                ),
+                            },
                         },
                     ));
                 }
             }
-            for call in context.call_index.calls(def) {
-                let TargetNode::Direct(instance) = call.target else {
-                    continue;
-                };
-                let instance = self.graph[instance];
-                if instance.dispatch != crate::values::Dispatch::Item {
-                    continue;
-                }
-                let callee_def = instance.def;
-                let Some(callee) = summaries.get(&callee_def) else {
-                    continue;
-                };
-                let callee = self.graph[*callee];
-                let invocation = Invocation {
-                    relocation: Relocation::Into(None),
-                    generics: instance.args.clone(),
-                };
-                let guards = self.resolve_guards(&call.guards)?;
-                let mut checks = self.graph.scan(callee.checks);
-                while let Some(check) = checks.next() {
-                    let local_guards = self.resolve_guards(&check.guards)?;
-                    if let Some(_) =
-                        self.established(check.condition, &local_guards, &check.basis)?
-                    {
-                        continue;
-                    }
-                    let mut path = crate::sequence::Sequence::EMPTY;
-                    let mut input = self.graph.scan(check.guards);
-                    while let Some(guard) = input.next() {
-                        let guard =
-                            self.graph
-                                .substitute_condition(guard, &call.arguments, &invocation)?;
-                        let guard = self.resolve_condition(guard, &guards)?;
-                        path = self.graph.push(path, guard)?;
-                    }
-                    if self.graph.conjunction(&path, &guards)? != Truth::Proven {
-                        continue;
-                    }
-                    let condition = self.graph.substitute_condition(
-                        check.condition,
-                        &call.arguments,
-                        &invocation,
-                    )?;
-                    let basis = match &check.basis {
-                        CheckBasis::Expression => CheckBasis::Expression,
-                        CheckBasis::ControlFlow(basis) => CheckBasis::ControlFlow(
-                            self.graph
-                                .substitute_guards(basis, &call.arguments, &invocation)?,
-                        ),
-                    };
-                    let basis = self.graph.combine_bases(&call.basis, &basis)?;
-                    if let Some(established) = self.established(condition, &guards, &basis)?
-                        && checks_reported.insert(call.span)
-                    {
-                        let origin = Consumer {
-                            def: callee_def,
-                            span: check.span,
-                            operation: Operation::Condition,
-                        }
-                        .source(tcx, sources);
-                        let evidence = established.render(
-                            tcx,
-                            def,
-                            self.graph,
-                            &context.restorer,
-                            Some(origin),
-                        )?;
-                        findings.push((
-                            ReportSite::Local(local),
-                            states::Finding {
-                                span: call.span,
-                                evidence,
-                            },
-                        ));
-                    }
-                }
-            }
-            let exported = tcx.effective_visibilities(()).is_exported(local);
-            let mut reported = FxIndexMap::default();
-            let mut coverage = FxIndexMap::default();
-            let demand = match (exported, gaps) {
-                (true, AnalysisGaps::Show) => evaluator::ReportDemand::ExportedContract,
-                _ => evaluator::ReportDemand::LocalFindings,
-            };
-            let requirements_start = findings.len();
-            let requirements = self.resolve_requirements(def, demand)?;
-            for (span, mut group) in requirements {
-                while let Some(report) = self.next_requirement(&mut group)? {
-                    let Some(report) = (match report {
-                        evaluator::RequirementReport::Pending(id) => {
-                            self.report_requirement(&mut group, id, span)?
-                        }
-                        evaluator::RequirementReport::Resolved(requirement) => Some(requirement),
-                    }) else {
-                        continue;
-                    };
-                    let evaluator::ResolvedRequirement {
-                        requirement,
-                        condition,
-                        outcome,
-                    } = report;
-                    let consumer = self.graph[requirement.consumer].export(self.graph);
-                    let guards = requirement.guards;
-                    if let Some(()) = self.construction_guarantee(tcx, def, condition, context)? {
-                        continue;
-                    }
-                    if let Truth::Unknown(_) = outcome {
-                        let mut stale = None;
-                        let mut facts = self.graph.scan(requirement.invalidated);
-                        while let Some(fact) = facts.next() {
-                            let fact_condition = self.resolve_condition(fact.condition, &guards)?;
-                            let restored = self.graph.push(guards, fact_condition)?;
-                            if self.graph.truth(condition, &restored)? == Truth::Proven {
-                                stale = Some(fact);
-                                break;
-                            }
-                        }
-                        if let Some(fact) = stale {
-                            let mutation = Consumer {
-                                def: fact.def,
-                                span: fact.span,
-                                operation: Operation::Condition,
-                            };
-                            publish_requirement_finding(
-                                tcx,
-                                &mut reported,
-                                local,
-                                &consumer,
-                                requirement.span,
-                                condition,
-                                RequirementEvidence::Invalidated {
-                                    def,
-                                    condition,
-                                    mutation,
-                                },
-                                findings.len(),
-                            );
-                            continue;
-                        }
-                    }
-                    let displayed = if let Some(()) = self.graph.known(NodeId::Condition(condition))
-                    {
-                        condition
-                    } else {
-                        requirement.condition
-                    };
-                    if let Some(operation) = (diagnostics::Condition {
-                        restorer: &context.restorer,
-                        tcx,
-                        def,
-                        graph: self.graph,
-                        condition: displayed,
-                    })
-                    .unsupported(&consumer)
-                    {
-                        if !exported || gaps == AnalysisGaps::Hide {
-                            continue;
-                        }
-                        publish_requirement_finding(
-                            tcx,
-                            &mut coverage,
-                            local,
-                            &consumer,
-                            requirement.span,
-                            condition,
-                            RequirementEvidence::AnalysisIncomplete {
-                                operation: operation.into(),
-                                consumer: consumer.clone(),
-                            },
-                            findings.len(),
-                        );
-                        continue;
-                    }
-                    if let Truth::Proven = outcome {
-                        continue;
-                    }
-                    if let Truth::Refuted = outcome
-                        && self
-                            .graph
-                            .conjunction(&guards, &crate::sequence::Sequence::EMPTY)?
-                            == Truth::Proven
-                    {
-                        publish_requirement_finding(
-                            tcx,
-                            &mut reported,
-                            local,
-                            &consumer,
-                            requirement.span,
-                            condition,
-                            RequirementEvidence::Invalid {
-                                def,
-                                condition: displayed,
-                                consumer: consumer.clone(),
-                                origin: if def != consumer.def || requirement.span != consumer.span
-                                {
-                                    Some(consumer.clone())
-                                } else {
-                                    None
-                                },
-                            },
-                            findings.len(),
-                        );
-                        continue;
-                    }
-                    {
-                        let mut representation = None;
-                        if let ConditionNode::Compare(
-                            order @ (Order::LessEqual | Order::Less),
-                            left,
-                            right,
-                        ) = self.graph[condition].clone()
-                            && let (ExprNode::Field(..), ExprNode::Field(..)) =
-                                (&self.graph[left], &self.graph[right])
-                            && let Some(first) = parameter_field(tcx, def, self.graph, left)
-                            && let Some(second) = parameter_field(tcx, def, self.graph, right)
-                            && first.owner == second.owner
-                            && first.argument == second.argument
-                            && first.index != second.index
-                        {
-                            let adt = tcx.adt_def(first.owner);
-                            let fields = &adt.non_enum_variant().fields;
-                            if let None = self.graph.items(guards).next() {
-                                let constructors = context
-                                    .owners
-                                    .get(&first.owner)
-                                    .into_iter()
-                                    .flat_map(|facts| &facts.constructors);
-                                for &(constructor, id) in constructors {
-                                    let summary = self.graph[id];
-                                    let Some(constructor_local) = constructor.as_local() else {
-                                        continue;
-                                    };
-                                    let mut returns = self.graph.scan(summary.returns);
-                                    while let Some(returned) = returns.next() {
-                                        let unknown = self.graph.intern_expr(ExprNode::Unknown)?;
-                                        let arguments = crate::sequence::Sequences::from_iter(
-                                            self.graph.as_mut(),
-                                            (0..=first.argument).map(|index| {
-                                                if index == first.argument {
-                                                    returned.value
-                                                } else {
-                                                    unknown
-                                                }
-                                            }),
-                                        )?;
-                                        let mut guards = crate::sequence::Sequence::EMPTY;
-                                        let mut input = self.graph.scan(returned.guards);
-                                        while let Some(guard) = input.next() {
-                                            let empty = crate::sequence::Sequence::EMPTY;
-                                            let guard = self.resolve_condition(guard, &empty)?;
-                                            guards = self.graph.push(guards, guard)?;
-                                        }
-                                        let invocation = Invocation::LOCAL;
-                                        let instantiated = self.graph.substitute_condition(
-                                            condition,
-                                            &arguments,
-                                            &invocation,
-                                        )?;
-                                        let instantiated =
-                                            self.resolve_condition(instantiated, &guards)?;
-                                        let site = ReportSite::Construction {
-                                            constructor: constructor_local,
-                                            owner: first.owner,
-                                            first: first.index,
-                                            second: second.index,
-                                        };
-                                        if self.graph.truth(instantiated, &guards)?
-                                            == Truth::Refuted
-                                            && self.graph.conjunction(
-                                                &guards,
-                                                &crate::sequence::Sequence::EMPTY,
-                                            )? == Truth::Proven
-                                            && seen.insert(site)
-                                        {
-                                            findings.push((
-                                                site,
-                                                states::Finding {
-                                                    span: tcx.def_span(constructor),
-                                                    evidence:
-                                                        CompilerEvidence::InconsistentConstruction {
-                                                            assumption: format!(
-                                                                "returned fields violate {}",
-                                                                diagnostics::Condition {
-                                                                    restorer: &context.restorer,
-                                                                    tcx,
-                                                                    def,
-                                                                    graph: self.graph,
-                                                                    condition: instantiated
-                                                                }
-                                                                .text()?
-                                                            ),
-                                                            consumer: format!(
-                                                                "{} requires {}",
-                                                                diagnostics::item(tcx, def),
-                                                                diagnostics::Condition {
-                                                                    restorer: &context.restorer,
-                                                                    tcx,
-                                                                    def,
-                                                                    graph: self.graph,
-                                                                    condition
-                                                                }
-                                                                .text()?
-                                                            ),
-                                                        },
-                                                },
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            if fields[FieldIdx::from_usize(first.index)].vis.is_public()
-                                && fields[FieldIdx::from_usize(second.index)].vis.is_public()
-                            {
-                                let witness = format!(
-                                    "{} {{ {}: 1, {}: 0, .. }}",
-                                    diagnostics::item(tcx, first.owner),
-                                    fields[FieldIdx::from_usize(first.index)].name,
-                                    fields[FieldIdx::from_usize(second.index)].name
-                                );
-                                representation =
-                                    Some((first.owner, first.index, second.index, order, witness));
-                            }
-                        }
-                        match representation {
-                            Some((owner, first, second, order, witness)) => {
-                                let site = ReportSite::Representation {
-                                    owner: owner.expect_local(),
-                                    first,
-                                    second,
-                                    order,
-                                };
-                                if seen.insert(site) {
-                                    let fields = &tcx.adt_def(owner).non_enum_variant().fields;
-                                    let consumer = &consumer;
-                                    let location = tcx
-                                        .sess
-                                        .source_map()
-                                        .lookup_char_pos(consumer.span.source_callsite().lo());
-                                    findings.push((
-                                        site,
-                                        states::Finding {
-                                            span: tcx.def_span(owner),
-                                            evidence: CompilerEvidence::UnencodedPrecondition {
-                                                owner: diagnostics::item(tcx, owner),
-                                                requirement: format!(
-                                                    "{} {order} {}",
-                                                    fields[FieldIdx::from_usize(first)].name,
-                                                    fields[FieldIdx::from_usize(second)].name
-                                                ),
-                                                witness,
-                                                consumer: format!(
-                                                    "`{}` at {}:{}:{}",
-                                                    diagnostics::item(tcx, consumer.def),
-                                                    location
-                                                        .file
-                                                        .name
-                                                        .prefer_local_unconditionally(),
-                                                    location.line,
-                                                    location.col.0 as u128 + 1
-                                                ),
-                                            },
-                                        },
-                                    ));
-                                }
-                                continue;
-                            }
-                            None if exported && gaps == AnalysisGaps::Show => {
-                                publish_requirement_finding(
-                                    tcx,
-                                    &mut coverage,
-                                    local,
-                                    &consumer,
-                                    requirement.span,
-                                    condition,
-                                    RequirementEvidence::Unproven {
-                                        def,
-                                        condition: displayed,
-                                        consumer: consumer.clone(),
-                                        outcome,
-                                        origin: if def != consumer.def
-                                            || requirement.span != consumer.span
-                                        {
-                                            Some(consumer.clone())
-                                        } else {
-                                            None
-                                        },
-                                    },
-                                    findings.len(),
-                                );
-                                continue;
-                            }
-                            None => continue,
-                        }
-                    }
-                }
-            }
-            // Report concrete findings in the same order in both modes. Coverage only fills
-            // obligations that still lack a finding after all callees have contributed.
-            coverage.retain(|key, candidate| {
-                candidate.position = findings.len();
-                !reported.contains_key(key)
-            });
-            let positions = requirements_start..findings.len();
-            let mut direct = positions
-                .zip(findings.split_off(requirements_start))
-                .peekable();
-            let candidates = reported.into_iter().chain(coverage);
-            for (
-                (span, _),
-                RequirementCandidate {
-                    position,
-                    owner,
-                    evidence,
-                    ..
-                },
-            ) in candidates
-            {
-                while let Some((_, finding)) = direct.next_if(|(index, _)| *index < position) {
-                    findings.push(finding);
-                }
-                findings.push((
-                    ReportSite::Local(owner),
-                    states::Finding {
-                        span,
-                        evidence: self.render_requirement(evidence, tcx, context)?,
-                    },
-                ));
-            }
-            findings.extend(direct.map(|(_, finding)| finding));
         }
-        Ok(findings)
+        Ok(())
     }
 }

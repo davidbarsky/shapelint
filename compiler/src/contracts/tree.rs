@@ -149,7 +149,6 @@ pub enum Input<'a> {
     Condition(&'a Condition),
 }
 
-pub(crate) type Output = Root<Expr, Condition>;
 
 impl<'a> Input<'a> {
     fn hash_keys<H: Hasher>(self, state: &mut H) {
@@ -568,11 +567,29 @@ impl From<ConditionBuild<Expr>> for Condition {
 }
 
 impl<E, C> Root<E, C> {
-    pub(crate) fn build(
+    pub(crate) fn build_expr(
+        value: E,
+        expression: impl Fn(E) -> ExprBuild<E, C>,
+        condition: impl Fn(C) -> ConditionBuild<E>,
+    ) -> Expr {
+        let (mut expressions, _) = Self::Expr(value).build_stacks(expression, condition);
+        expressions.pop().expect("expression root produces one expression")
+    }
+
+    pub(crate) fn build_condition(
+        value: C,
+        expression: impl Fn(E) -> ExprBuild<E, C>,
+        condition: impl Fn(C) -> ConditionBuild<E>,
+    ) -> Condition {
+        let (_, mut conditions) = Self::Condition(value).build_stacks(expression, condition);
+        conditions.pop().expect("condition root produces one condition")
+    }
+
+    fn build_stacks(
         self,
         expression: impl Fn(E) -> ExprBuild<E, C>,
         condition: impl Fn(C) -> ConditionBuild<E>,
-    ) -> Root<Expr, Condition> {
+    ) -> (Vec<Expr>, Vec<Condition>) {
         let mut inputs = vec![self];
         let mut frames = Vec::new();
         let mut expressions = Vec::new();
@@ -617,11 +634,7 @@ impl<E, C> Root<E, C> {
                 }
             }
         }
-        match (expressions.pop(), conditions.pop()) {
-            (Some(expr), None) => Root::Expr(expr),
-            (None, Some(condition)) => Root::Condition(condition),
-            _ => unreachable!("one result per root"),
-        }
+        (expressions, conditions)
     }
 }
 
@@ -728,18 +741,12 @@ impl Condition {
 
 impl Clone for Expr {
     fn clone(&self) -> Self {
-        match Root::Expr(self).build(Expr::decompose, Condition::decompose) {
-            Root::Expr(value) => value,
-            Root::Condition(_) => unreachable!("expression root"),
-        }
+        Root::build_expr(self, Expr::decompose, Condition::decompose)
     }
 }
 impl Clone for Condition {
     fn clone(&self) -> Self {
-        match Root::Condition(self).build(Expr::decompose, Condition::decompose) {
-            Root::Condition(value) => value,
-            Root::Expr(_) => unreachable!("condition root"),
-        }
+        Root::build_condition(self, Expr::decompose, Condition::decompose)
     }
 }
 

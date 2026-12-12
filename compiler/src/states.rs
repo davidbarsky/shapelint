@@ -141,11 +141,16 @@ impl<'tcx> Visitor<'tcx> for Moves<'tcx> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StateType {
-    pub definition: DefId,
+    definition: DefId,
     fingerprint: Fingerprint,
 }
 
 impl StateType {
+    // shapelint: allow(shallow-helper) Preserves StateType::from_ty's struct-definition invariant.
+    pub fn definition(self) -> DefId {
+        self.definition
+    }
+
     fn from_ty<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, ty: ty::Ty<'tcx>) -> Option<Self> {
         let ty::Adt(adt, _) = *ty.kind() else {
             return None;

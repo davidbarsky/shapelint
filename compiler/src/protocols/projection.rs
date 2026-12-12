@@ -190,7 +190,7 @@ impl<'p, 'g> Rewrite<'g, ConditionId<'g>> for Operation<'p, 'g> {
                     };
                     match certificate {
                         Bounds::Contradictory => sets.insert(SetId::EMPTY, *component),
-                        _ => Ok(SetId::EMPTY),
+                        Bounds::Interval { .. } => Ok(SetId::EMPTY),
                     }
                 }
                 persistent::Part::Branch(left, right) => {
