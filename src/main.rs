@@ -726,82 +726,68 @@ fn changed_files(
     Ok(files)
 }
 
-/// Claude Code PostToolUse adapter. Exit 2 puts stderr in front of Claude; exit 0 is silent.
-/// Findings already reported in this session (same fingerprint) are not repeated. Output is
-/// always plain: it goes to a model, not a terminal.
-fn hook_claude(only: Option<RuleSet>, exclude: &[PathBuf]) -> Result<ExitCode, CliError> {
-    let mut input = String::new();
-    match std::io::stdin().read_to_string(&mut input) {
-        Ok(_) => {}
-        Err(source) => {
-            eprintln!("shapelint: could not read hook event: {source}");
-            return Ok(ExitCode::SUCCESS);
-        }
-    }
-    let Ok(event) = serde_json::from_str::<serde_json::Value>(&input) else {
-        return Ok(ExitCode::SUCCESS);
-    };
-    let Some(file) = event
-        .pointer("/tool_input/file_path")
-        .and_then(|v| v.as_str())
-    else {
-        return Ok(ExitCode::SUCCESS);
-    };
-    let cwd = event.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-    let path = PathBuf::from(file);
-    let path = match path.is_absolute() {
-        true => path,
-        false => match cwd.as_ref() {
-            Some(directory) => directory.join(path),
-            None => path,
-        },
-    };
-    let Some(_) = Language::of(&path.to_string_lossy()) else {
-        return Ok(ExitCode::SUCCESS);
-    };
-    // `.shapelint` is found from the session's cwd (the project), not the hook process's cwd.
-    let config_start = match cwd.as_deref().or(path.parent()) {
-        Some(directory) => directory,
-        None => Path::new("."),
-    };
-    let config = load_config(config_start, only, SourceMode::Omit, exclude)?;
-    if let Some(_) = excluded(&path, &config.exclude)? {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(source) => {
-            eprintln!("shapelint: could not read {}: {source}", path.display());
-            return Ok(ExitCode::SUCCESS);
-        }
-    };
-    // A relative name keeps path heuristics (tests/, BUCK) working and output short.
-    let shown = match cwd.as_ref() {
-        Some(directory) => match path.strip_prefix(directory) {
-            Ok(relative) => relative.to_path_buf(),
-            Err(_) => path.clone(),
-        },
-        None => path.clone(),
-    };
-    let source = match SourceInput::try_new(shown.to_string_lossy(), text) {
-        Ok(source) => source,
-        Err(e) => {
-            eprintln!("shapelint: {e}");
-            return Ok(ExitCode::SUCCESS);
-        }
-    };
-    let findings = match shapelint::lint(&source, &config) {
-        Ok(findings) => findings,
-        Err(e) => {
-            eprintln!("shapelint: {e}");
-            return Ok(ExitCode::SUCCESS);
-        }
-    };
+/// Upper bound on a Claude Code PostToolUse JSON payload read from stdin.
+const MAX_HOOK_INPUT_BYTES: u64 = 16 << 20;
 
-    let session = match event.get("session_id").and_then(|v| v.as_str()) {
-        Some(session) => session,
-        None => "default",
-    };
+struct HookEvent {
+    path: PathBuf,
+    shown: PathBuf,
+    config_start: PathBuf,
+    session: String,
+}
+
+impl std::str::FromStr for HookEvent {
+    type Err = ();
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(input) else {
+            return Err(());
+        };
+        let Some(file) = event
+            .pointer("/tool_input/file_path")
+            .and_then(|v| v.as_str())
+        else {
+            return Err(());
+        };
+        let cwd = event.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
+        let raw_path = PathBuf::from(file);
+        let path = match raw_path.is_absolute() {
+            true => raw_path,
+            false => match cwd.as_ref() {
+                Some(directory) => directory.join(raw_path),
+                None => raw_path,
+            },
+        };
+        let Some(_) = Language::of(&path.to_string_lossy()) else {
+            return Err(());
+        };
+        // `.shapelint` is found from the session's cwd (the project), not the hook process's cwd.
+        let config_start = match cwd.as_deref().or(path.parent()) {
+            Some(directory) => directory.to_path_buf(),
+            None => PathBuf::from("."),
+        };
+        // A relative name keeps path heuristics (tests/, BUCK) working and output short.
+        let shown = match cwd.as_ref() {
+            Some(directory) => match path.strip_prefix(directory) {
+                Ok(relative) => relative.to_path_buf(),
+                Err(_) => path.clone(),
+            },
+            None => path.clone(),
+        };
+        let session = match event.get("session_id").and_then(|v| v.as_str()) {
+            Some(session) => session.to_owned(),
+            None => "default".to_owned(),
+        };
+        Ok(Self {
+            path,
+            shown,
+            config_start,
+            session,
+        })
+    }
+}
+
+fn record_fresh_hook_findings(session: &str, findings: Vec<Finding>) -> Option<Vec<Finding>> {
     let state_dir = match std::env::var_os("SHAPELINT_STATE_DIR") {
         Some(path) => PathBuf::from(path),
         None => std::env::temp_dir().join("shapelint"),
@@ -818,7 +804,7 @@ fn hook_claude(only: Option<RuleSet>, exclude: &[PathBuf]) -> Result<ExitCode, C
                 "shapelint: could not read hook state {}: {source}",
                 state.display()
             );
-            return Ok(ExitCode::SUCCESS);
+            return None;
         }
     };
     let seen: rustc_hash::FxHashSet<&str> = seen.lines().collect();
@@ -827,7 +813,7 @@ fn hook_claude(only: Option<RuleSet>, exclude: &[PathBuf]) -> Result<ExitCode, C
         .filter(|f| !seen.contains(f.fingerprint.as_str()))
         .collect();
     if fresh.is_empty() {
-        return Ok(ExitCode::SUCCESS);
+        return None;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -838,11 +824,67 @@ fn hook_claude(only: Option<RuleSet>, exclude: &[PathBuf]) -> Result<ExitCode, C
             let _ = writeln!(f, "{}", finding.fingerprint);
         }
     }
+    Some(fresh)
+}
+
+/// Claude Code PostToolUse adapter. Exit 2 puts stderr in front of Claude; exit 0 is silent.
+/// Findings already reported in this session (same fingerprint) are not repeated. Output is
+/// always plain: it goes to a model, not a terminal.
+fn hook_claude(only: Option<RuleSet>, exclude: &[PathBuf]) -> Result<ExitCode, CliError> {
+    let mut input = String::new();
+    match std::io::stdin()
+        .take(MAX_HOOK_INPUT_BYTES + 1)
+        .read_to_string(&mut input)
+    {
+        Ok(_) => {}
+        Err(source) => {
+            eprintln!("shapelint: could not read hook event: {source}");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    if input.len() as u64 > MAX_HOOK_INPUT_BYTES {
+        eprintln!("shapelint: hook event exceeded {MAX_HOOK_INPUT_BYTES} bytes");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Ok(event) = input.parse::<HookEvent>() else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let config = load_config(&event.config_start, only, SourceMode::Omit, exclude)?;
+    if let Some(_) = excluded(&event.path, &config.exclude)? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let text = match std::fs::read_to_string(&event.path) {
+        Ok(text) => text,
+        Err(source) => {
+            eprintln!(
+                "shapelint: could not read {}: {source}",
+                event.path.display()
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let source = match SourceInput::try_new(event.shown.to_string_lossy(), text) {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("shapelint: {e}");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let findings = match shapelint::lint(&source, &config) {
+        Ok(findings) => findings,
+        Err(e) => {
+            eprintln!("shapelint: {e}");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let Some(fresh) = record_fresh_hook_findings(&event.session, findings) else {
+        return Ok(ExitCode::SUCCESS);
+    };
     let mut err = std::io::stderr().lock();
     let _ = writeln!(
         err,
         "shapelint found new lints in {}. Interpret each signal using the source, its callers, and the project's requirements. Make the change when the evidence supports it. When the existing code is appropriate, keep it and explain why.\n",
-        shown.display()
+        event.shown.display()
     );
     let _ = write!(err, "{}", shapelint::render(&fresh, &source, Style::Plain));
     Ok(ExitCode::from(2))

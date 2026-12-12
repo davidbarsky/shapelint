@@ -497,6 +497,33 @@ fn main() -> ExitCode {
         cargo_output: CargoOutput::Other,
         diagnostics,
     };
+    let summary_paths = match parse_driver_args(&mut arguments, &mut driver, &mut args, style) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("shapelint-driver: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    driver.summary_inputs = match artifacts::Inputs::try_from(summary_paths.as_slice()) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("shapelint-driver: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    args.extend(std::mem::take(&mut driver.summary_inputs.externs));
+    match compile(args, &mut driver) {
+        ExitCode::SUCCESS => driver.status,
+        status => status,
+    }
+}
+
+fn parse_driver_args(
+    arguments: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+    driver: &mut Driver,
+    args: &mut Vec<String>,
+    style: Style,
+) -> Result<Vec<std::path::PathBuf>, String> {
     let mut summary_paths = Vec::new();
     while let Some(arg) = arguments.next() {
         if arg == "--cargo-check-only" {
@@ -507,8 +534,7 @@ fn main() -> ExitCode {
             driver.analysis_gaps = AnalysisGaps::Show;
         } else if arg == "--summary-input" || arg == "--summary-output" {
             let Some(path) = arguments.next() else {
-                eprintln!("shapelint-driver: {arg} requires a path");
-                return ExitCode::FAILURE;
+                return Err(format!("{arg} requires a path"));
             };
             match arg.as_str() {
                 "--summary-input" => summary_paths.push(path.into()),
@@ -524,31 +550,18 @@ fn main() -> ExitCode {
                 Some("library") => callers::Scope::Library,
                 Some("target") => callers::Scope::Target,
                 Some(_) | None => {
-                    eprintln!("shapelint-driver: --analysis-scope requires library or target");
-                    return ExitCode::FAILURE;
+                    return Err("--analysis-scope requires library or target".into());
                 }
             };
         } else if let Err(error) =
             driver
                 .diagnostics
-                .parse_or_forward(arg, &mut arguments, &mut args, style)
+                .parse_or_forward(arg, arguments, args, style)
         {
-            eprintln!("shapelint-driver: {error}");
-            return ExitCode::FAILURE;
+            return Err(error.to_string());
         }
     }
-    driver.summary_inputs = match artifacts::Inputs::try_from(summary_paths.as_slice()) {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            eprintln!("shapelint-driver: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    args.extend(std::mem::take(&mut driver.summary_inputs.externs));
-    match compile(args, &mut driver) {
-        ExitCode::SUCCESS => driver.status,
-        status => status,
-    }
+    Ok(summary_paths)
 }
 
 fn compile(mut args: Vec<String>, callbacks: &mut (dyn Callbacks + Send)) -> ExitCode {
