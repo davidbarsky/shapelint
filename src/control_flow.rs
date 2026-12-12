@@ -82,6 +82,16 @@ pub enum CompilerEvidence {
     UnboundedBodyCollect {
         method: String,
     },
+    IoLogicTangle {
+        io_ops: usize,
+        branches: usize,
+    },
+    TangledControlFlow {
+        max_loop_depth: usize,
+        loop_jumps: usize,
+        labeled_jumps: usize,
+        loop_branches: usize,
+    },
     OptionBoundary {
         parameter: String,
         chain: Vec<Related>,
@@ -357,6 +367,39 @@ pub fn lint_compiler(
                     "unbounded read into memory",
                 )
                 .help("Cap the stream with `.take(limit)` / `Limited` or validate a dominating size bound before collecting."),
+            ),
+            CompilerEvidence::IoLogicTangle { io_ops, branches } => (
+                "io-logic-tangle",
+                Report::new(
+                    format!(
+                        "function interleaves {io_ops} I/O operations with {branches} decision branches"
+                    ),
+                    *span,
+                    "I/O orchestration tangled with branching logic",
+                )
+                .help("Extract the state machine or decision logic into a pure core, leaving the I/O shell thin."),
+            ),
+            CompilerEvidence::TangledControlFlow {
+                max_loop_depth,
+                loop_jumps,
+                labeled_jumps,
+                loop_branches,
+            } => (
+                "tangled-control-flow",
+                Report::new(
+                    if *labeled_jumps > 0 {
+                        format!(
+                            "function has tangled cyclic control flow ({loop_branches} branches in loops, {labeled_jumps} labeled jump(s), max loop depth {max_loop_depth})"
+                        )
+                    } else {
+                        format!(
+                            "function has tangled cyclic control flow ({loop_branches} branches in loops, {loop_jumps} loop jumps, max loop depth {max_loop_depth})"
+                        )
+                    },
+                    *span,
+                    "non-linear cyclic control flow",
+                )
+                .help("Flatten nested loops or labeled jumps into helper functions or an explicit state machine."),
             ),
             CompilerEvidence::OptionBoundary { parameter, chain } => {
                 let mut report = Report::new("optionality passes through this call chain", *span, format!("`{parameter}` reaches the absence decision unchanged"))

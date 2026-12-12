@@ -3,6 +3,7 @@ mod correlated_option_fields;
 mod exposed_validated_fields;
 mod field_leaks;
 mod forwarded_fields;
+mod io_and_control_flow;
 mod phase_bleed_variants;
 mod redundant_private_guards;
 mod tangles;
@@ -28,6 +29,7 @@ pub(crate) fn findings(tcx: TyCtxt<'_>, sources: &Sources) -> Result<Vec<Located
     findings.extend(redundant_private_guards::findings(tcx, sources)?);
     findings.extend(phase_bleed_variants::findings(tcx, sources)?);
     findings.extend(async_lifecycle::findings(tcx, sources)?);
+    findings.extend(io_and_control_flow::findings(tcx, sources)?);
     findings.extend(unbounded_collect::findings(tcx, sources)?);
     Ok(findings)
 }

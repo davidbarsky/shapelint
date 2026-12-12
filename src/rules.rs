@@ -121,6 +121,16 @@ pub const RULES: &[Rule] = &[
         summary: "biased select! in a loop places a timer arm ahead of a channel or cancellation arm",
     },
     Rule {
+        id: "io-logic-tangle",
+        set: RuleSet::Lints,
+        summary: "function interleaves multiple I/O or effect boundaries with high branching complexity (compiler driver only)",
+    },
+    Rule {
+        id: "tangled-control-flow",
+        set: RuleSet::Lints,
+        summary: "function has non-linear cyclic control flow with nested loops or labeled jumps and dense branching (compiler driver only)",
+    },
+    Rule {
         id: "correlated-state",
         set: RuleSet::Lints,
         summary: "constructed fields preserve an implication not encoded by their types",
